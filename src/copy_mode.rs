@@ -2790,6 +2790,58 @@ pub fn capture_pane_range_from(app: &mut AppState, s: Option<i32>, e: Option<i32
     Ok(Some(text))
 }
 
+/// `show-history` (psmux extension): the active pane's history rows from
+/// row number `start` to `end` (both kept inside the history), one
+/// "number TAB text" line each, the text as `capture-pane -p` (`-e` with
+/// `styled`) gives it.  The numbers are read before and after the rows, and
+/// the read is made again when output moved the history meanwhile, so each
+/// number is the row's own.
+pub fn show_history(app: &mut AppState, start: Option<u64>, end: Option<u64>, styled: bool) -> Result<String, String> {
+    let numbers = |app: &AppState| -> Option<(u64, u64)> {
+        let win = app.windows.get(app.active_idx)?;
+        let p = crate::tree::active_pane(&win.root, &win.active_path)?;
+        let parser = p.live_parser().lock().ok()?;
+        Some((parser.screen().history_first_line(), parser.screen().history_end_line()))
+    };
+    for _ in 0..8 {
+        let Some((first, end_line)) = numbers(app) else { return Err("no current pane".to_string()) };
+        if first == end_line {
+            return Ok(String::new());
+        }
+        let s = start.unwrap_or(first).max(first);
+        let e = end.unwrap_or(end_line - 1).min(end_line - 1);
+        if s > e {
+            return Ok(String::new());
+        }
+        // capture-pane counts history rows up from the screen's top row, -1.
+        let rel = |line: u64| i32::try_from(-i64::try_from(end_line - line).unwrap_or(i64::MAX)).unwrap_or(i32::MIN + 1);
+        let opts = CaptureOpts::default();
+        let text = if styled {
+            capture_pane_styled_from(app, Some(rel(s)), Some(rel(e)), None, opts, false)
+        } else {
+            capture_pane_range_from(app, Some(rel(s)), Some(rel(e)), None, opts, false)
+        }
+        .map_err(|err| err.to_string())?
+        .unwrap_or_default();
+        if numbers(app) != Some((first, end_line)) {
+            continue;
+        }
+        let mut lines: Vec<&str> = text.split_terminator('\n').collect();
+        if lines.is_empty() && s == e {
+            lines.push("");
+        }
+        if u64::try_from(lines.len()).unwrap_or(0) != e - s + 1 {
+            continue;
+        }
+        let mut out = String::new();
+        for (k, line) in lines.iter().enumerate() {
+            out.push_str(&format!("{}\t{}\n", s + k as u64, line));
+        }
+        return Ok(out);
+    }
+    Err("the history kept changing while it was read".to_string())
+}
+
 /// Capture a pane's screen content with ANSI escape sequences preserved.
 /// This is the `-e` flag for capture-pane.  Supports optional start/end range.
 /// Negative -S values read from scrollback history; i32::MIN means all retained history.

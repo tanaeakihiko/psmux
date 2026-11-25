@@ -3265,6 +3265,12 @@ pub(crate) fn dispatch(
                 CtrlReq::ClearHistory(reset_hyperlinks) => {
                     crate::window_ops::clear_active_pane_history(&mut app, reset_hyperlinks);
                 }
+                CtrlReq::ShowHistory { resp, start, end, styled } => {
+                    let _ = resp.send(crate::copy_mode::show_history(&mut app, start, end, styled));
+                }
+                CtrlReq::EditHistory { resp, line, delete, insert, buffer } => {
+                    let _ = resp.send(crate::window_ops::edit_active_pane_history(&mut app, line, delete, insert, buffer.as_deref()));
+                }
                 CtrlReq::SaveBuffer(path) => {
                     if let Some(content) = app.paste_top() {
                         let _ = std::fs::write(&path, content);

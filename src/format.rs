@@ -2526,6 +2526,22 @@ fn expand_var_inner(var: &str, app: &AppState, win_idx: usize) -> String {
             }
             "0".into()
         }
+        // psmux extension: the numbers show-history, insert-history and
+        // delete-history take (vt100 `history_first_line`, `history_end_line`).
+        // Read together in one format, the two agree.
+        "history_first_line" | "history_end_line" => {
+            if let Some(p) = target_pane() {
+                if let Ok(parser) = p.live_parser().lock() {
+                    let screen = parser.screen();
+                    return if var == "history_first_line" {
+                        screen.history_first_line().to_string()
+                    } else {
+                        screen.history_end_line().to_string()
+                    };
+                }
+            }
+            String::new()
+        }
         // history_bytes is how much the active pane's scrollback actually
         // occupies.  It used to be hardcoded to 0, which hid exactly the
         // growth issue #641 was about; now that a row is compacted to its used

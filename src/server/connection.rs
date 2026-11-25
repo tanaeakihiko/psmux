@@ -6362,6 +6362,52 @@ match cmd {
         let (flags, _) = crate::cli::options_and_operand_start("clear-history", &args);
         let _ = tx.send(CtrlReq::ClearHistory(flags.contains('H')));
     }
+    // psmux extensions: read and edit a pane's history by row number
+    // (#{history_first_line}, #{history_end_line}); tmux has none of them.
+    "show-history" | "insert-history" | "delete-history" => {
+        let value = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1]);
+        let number = |flag: &str| -> Result<Option<u64>, String> {
+            match value(flag) {
+                None => Ok(None),
+                Some(v) => v.parse::<u64>().map(Some).map_err(|_| format!("bad number for {}: {}", flag, v)),
+            }
+        };
+        let result: Result<Option<String>, String> = (|| {
+            if cmd == "show-history" {
+                let (flags, _) = crate::cli::options_and_operand_start("show-history", &args);
+                let (rtx, rrx) = mpsc::channel();
+                let _ = tx.send(CtrlReq::ShowHistory { resp: rtx, start: number("-S")?, end: number("-E")?, styled: flags.contains('e') });
+                return rrx.recv().map_err(|_| "no reply".to_string())?.map(Some);
+            }
+            let line = number("-l")?.ok_or_else(|| "-l line is needed".to_string())?;
+            let insert = cmd == "insert-history";
+            let delete = if insert { number("-d")?.unwrap_or(0) } else { number("-n")?.unwrap_or(1) };
+            let buffer = if insert { value("-b").map(str::to_string) } else { None };
+            let (rtx, rrx) = mpsc::channel();
+            let _ = tx.send(CtrlReq::EditHistory { resp: rtx, line, delete, insert, buffer });
+            rrx.recv().map_err(|_| "no reply".to_string())?.map(|()| None)
+        })();
+        match result {
+            Ok(Some(text)) => {
+                if persistent {
+                    let _ = tx.send(CtrlReq::ShowTextPopup("show-history".to_string(), text));
+                } else {
+                    let _ = write_stream.write_all(text.as_bytes());
+                    let _ = write_stream.flush();
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if persistent {
+                    let _ = tx.send(CtrlReq::StatusMessage(e));
+                } else {
+                    let _ = writeln!(write_stream, "ERROR: {}", e);
+                    let _ = write_stream.flush();
+                }
+            }
+        }
+        if !persistent && pending_chain.is_empty() { break; }
+    }
     // TEST ONLY: `debug-stall <ms>` stalls the server loop so a test can
     // reproduce a long stall on demand.  Inert (an unknown command) unless
     // the server process was started with PSMUX_TEST_STALL_HOOK=1; the CLI

@@ -6382,6 +6382,19 @@ fn run_main_with(argv: Vec<String>, alias_expanded: bool) -> io::Result<()> {
                 }
                 return Ok(());
             }
+            // psmux extensions: read and edit a pane's history by row number.
+            // The server prints show-history's rows; an error goes to stderr
+            // with exit 1.
+            "show-history" | "insert-history" | "delete-history" => {
+                let full = cmd_args.iter().map(|s| crate::util::quote_arg_if_needed(s)).collect::<Vec<String>>().join(" ");
+                let resp = send_control_with_response(format!("{}\n", full))?;
+                if resp.trim_start().starts_with("ERROR") {
+                    eprintln!("psmux: {}", resp.trim_start().trim_start_matches("ERROR:").trim());
+                    std::process::exit(1);
+                }
+                print!("{}", resp);
+                return Ok(());
+            }
             // unlink-window - Unlink a window
             "unlink-window" | "unlinkw" => {
                 // #693 item 2: the -t names the window to unlink and has to

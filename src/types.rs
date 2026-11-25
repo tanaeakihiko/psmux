@@ -4801,6 +4801,25 @@ pub enum CtrlReq {
     CopyModePageUp,
     /// `clear-history`; true with `-H`, which also forgets the hyperlinks.
     ClearHistory(bool),
+    /// `show-history` (psmux extension): the active pane's history rows from
+    /// `start` to `end` (history row numbers), one "number TAB text" line
+    /// each, styled with `-e`.
+    ShowHistory {
+        resp: mpsc::Sender<Result<String, String>>,
+        start: Option<u64>,
+        end: Option<u64>,
+        styled: bool,
+    },
+    /// `insert-history` and `delete-history` (psmux extension): remove
+    /// `delete` history rows at `line`, then, when `insert`, put the lines of
+    /// the buffer (`buffer`, or the most recent one) in before `line`.
+    EditHistory {
+        resp: mpsc::Sender<Result<(), String>>,
+        line: u64,
+        delete: u64,
+        insert: bool,
+        buffer: Option<String>,
+    },
     /// `send-keys -R`: reset the target pane's terminal state as RIS does
     /// (tmux colour_palette_clear plus input_reset(wp->ictx, 1)), sending
     /// the program nothing.
@@ -5624,6 +5643,7 @@ impl CtrlReq {
             | CtrlReq::CapturePane(..)
             | CtrlReq::CapturePaneStyled(..)
             | CtrlReq::CapturePaneRange(..)
+            | CtrlReq::ShowHistory { .. }
             // A -t lookup; a failed one marks the frame dirty itself for
             // the status line error.
             | CtrlReq::ValidateTarget { .. }

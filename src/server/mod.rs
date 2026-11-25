@@ -8155,6 +8155,12 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // the way tmux does; see clear_active_pane_history.
                     crate::window_ops::clear_active_pane_history(&mut app, reset_hyperlinks);
                 }
+                CtrlReq::ShowHistory { resp, start, end, styled } => {
+                    let _ = resp.send(crate::copy_mode::show_history(&mut app, start, end, styled));
+                }
+                CtrlReq::EditHistory { resp, line, delete, insert, buffer } => {
+                    let _ = resp.send(crate::window_ops::edit_active_pane_history(&mut app, line, delete, insert, buffer.as_deref()));
+                }
                 CtrlReq::DebugStall(ms) => {
                     // TEST ONLY, see CtrlReq::DebugStall: a deliberate stall
                     // of the server loop, reachable only through the env

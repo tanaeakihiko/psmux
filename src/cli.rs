@@ -126,6 +126,10 @@ const ARGS_TEMPLATES: &[(&str, &str, &str)] = &[
     // come from psmux's own handlers (docs/tmux_args_reference.md is the
     // per-command flag list psmux actually parses).
     ("send-paste",            "",           "t:"),
+    // Read and edit a pane's history by row number (src/server/connection.rs).
+    ("show-history",          "",           "eE:S:t:"),
+    ("insert-history",        "",           "b:d:l:t:"),
+    ("delete-history",        "",           "l:n:t:"),
 ];
 
 /// Value-taking flags psmux adds to a command that tmux's template does not

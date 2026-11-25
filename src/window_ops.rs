@@ -4580,6 +4580,48 @@ pub fn clear_active_pane_history(app: &mut AppState, reset_hyperlinks: bool) {
     }
 }
 
+/// The most text one `insert-history` takes from a buffer.
+const INSERT_HISTORY_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// `insert-history` and `delete-history` (psmux extensions; tmux has no
+/// command that edits a pane's history) on the active pane: remove `delete`
+/// history rows at row number `line`, then, when `insert`, put the lines of
+/// `buffer` (or the most recent buffer) in before `line`.  The pane's LIVE
+/// history is edited, also while copy mode shows its snapshot, which keeps
+/// what it showed until copy mode is entered again.  The rows from `line` on
+/// and the screen keep their numbers.  At most `history-limit` rows and
+/// `INSERT_HISTORY_MAX_BYTES` of text go in at once.
+pub fn edit_active_pane_history(
+    app: &mut AppState,
+    line: u64,
+    delete: u64,
+    insert: bool,
+    buffer: Option<&str>,
+) -> Result<(), String> {
+    let text = if insert {
+        // cmd-paste-buffer.c / cmd-save-buffer.c wording.
+        let text = match buffer {
+            Some(name) => app.paste_get(name).ok_or_else(|| format!("no buffer {}", name))?,
+            None => app.paste_top().ok_or_else(|| "no buffers".to_string())?,
+        };
+        if text.len() > INSERT_HISTORY_MAX_BYTES {
+            return Err(format!("buffer too large: {} bytes", text.len()));
+        }
+        Some(text.to_string())
+    } else {
+        None
+    };
+    let max_rows = app.history_limit;
+    let win = &mut app.windows[app.active_idx];
+    let p = active_pane_mut(&mut win.root, &win.active_path).ok_or_else(|| "no current pane".to_string())?;
+    let mut parser = p.live_parser().lock().map_err(|_| "no current pane".to_string())?;
+    let edited = match text {
+        Some(text) => parser.screen_mut().insert_history(line, delete, &text, max_rows),
+        None => parser.screen_mut().delete_history(line, delete),
+    };
+    edited.map(|_| ()).map_err(|_| format!("line out of range: {}", line))
+}
+
 /// tmux spawn.c `spawn_window` with SPAWN_RESPAWN and no SPAWN_KILL: a
 /// window is refused while any of its panes still has a live process
 /// ("window <session>:<index> still active"); a window whose panes all
