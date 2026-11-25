@@ -251,6 +251,12 @@ impl Cell {
         &self.attrs
     }
 
+    /// Point the cell at another hyperlink id (0 = none), for a row moved
+    /// from one screen's hyperlink table into another's.
+    pub(crate) fn set_hyperlink_id(&mut self, id: u32) {
+        self.attrs.link = id;
+    }
+
     /// Returns the foreground color of the cell.
     #[must_use]
     pub fn fgcolor(&self) -> crate::Color {

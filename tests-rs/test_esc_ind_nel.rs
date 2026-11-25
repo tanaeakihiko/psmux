@@ -54,6 +54,6 @@ fn chafa_makes_room_for_its_image_below_the_command() {
     assert_eq!(p.screen().cursor_position(), (1, 0), "the row below the command");
     p.process(b"\x1bP0;1;0q\"1;1;40;40#1;2;100;0;0#1!40~\x1b\\\x1b[u");
     let img = &p.screen().images()[0];
-    assert_eq!(img.anchor_line, 1);
+    assert_eq!(img.anchor_line - p.screen().history_first_line(), 1);
     assert_eq!(p.screen().rows(0, 120).next().unwrap(), "PS> chafa");
 }

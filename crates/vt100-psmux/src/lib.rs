@@ -72,6 +72,7 @@ pub mod width;
 pub use attrs::{Color, UnderlineStyle};
 pub use callbacks::Callbacks;
 pub use cell::Cell;
+pub use grid::{HistoryEdit, HistoryEditError, HISTORY_LINE_BASE};
 pub use image::SixelImage;
 pub use palette::{parse_palette_index, parse_x11_colour, xterm_rgb, ColourPalette};
 pub use parser::Parser;

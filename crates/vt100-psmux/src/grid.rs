@@ -1,5 +1,28 @@
 use crate::term::BufWrite as _;
 
+/// The number `first_line` starts at.  `insert-history` numbers the rows it
+/// adds below the row it inserts before, so the older rows' numbers go down;
+/// starting this high keeps them above 0 however much is inserted.
+pub const HISTORY_LINE_BASE: u64 = 1 << 40;
+
+/// Why a history edit was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryEditError {
+    /// The line is not one of the history's, nor the one just after it.
+    OutOfRange,
+}
+
+/// What a history edit did to the numbering, for the images anchored to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryEdit {
+    /// The line the edit was made at (rows from here on kept their numbers).
+    pub line: u64,
+    /// Rows removed at `line`.
+    pub deleted: u64,
+    /// Rows put in before `line`.
+    pub inserted: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Grid {
     size: Size,
@@ -55,7 +78,7 @@ impl Grid {
             scrollback: std::collections::VecDeque::new(),
             scrollback_len,
             scrollback_offset: 0,
-            first_line: 0,
+            first_line: HISTORY_LINE_BASE,
             frozen: false,
         }
     }
@@ -94,6 +117,62 @@ impl Grid {
         self.first_line
             + u64::try_from(self.scrollback.len()).unwrap_or(u64::MAX)
             + u64::from(self.pos.row)
+    }
+
+    /// One past the newest history row: the number of the screen's top row.
+    pub fn history_end_line(&self) -> u64 {
+        self.first_line + u64::try_from(self.scrollback.len()).unwrap_or(u64::MAX)
+    }
+
+    /// The history row numbered `line`, if it is retained.
+    pub fn history_row(&self, line: u64) -> Option<&crate::row::Row> {
+        let i = usize::try_from(line.checked_sub(self.first_line)?).ok()?;
+        self.scrollback.get(i).map(std::convert::AsRef::as_ref)
+    }
+
+    /// Remove `delete` history rows from `line` on and put `rows` in before
+    /// whatever is then at `line` (`insert-history` and `delete-history`).
+    /// `line` may be `history_end_line()`, the screen's top row, to add to
+    /// the end of the history.  Rows from `line` on, the screen's included,
+    /// keep their numbers; the older rows' numbers move by `delete` minus the
+    /// rows put in.  The rows are compacted as every history row is, and the
+    /// oldest go past `history-limit` as they do when output scrolls.  The
+    /// screen is never touched.
+    pub fn edit_history(
+        &mut self,
+        line: u64,
+        delete: u64,
+        rows: Vec<crate::row::Row>,
+    ) -> Result<HistoryEdit, HistoryEditError> {
+        let end = self.history_end_line();
+        if line < self.first_line || line > end {
+            return Err(HistoryEditError::OutOfRange);
+        }
+        let at = usize::try_from(line - self.first_line).map_err(|_| HistoryEditError::OutOfRange)?;
+        let delete = delete.min(end - line);
+        let delete_n = usize::try_from(delete).unwrap_or(usize::MAX);
+        let inserted = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+        if self.first_line + delete < inserted {
+            return Err(HistoryEditError::OutOfRange);
+        }
+        let len_before = self.scrollback.len();
+        // A view scrolled back into the history keeps showing the same rows.
+        let view_top = len_before.saturating_sub(self.scrollback_offset);
+        self.scrollback.drain(at..at + delete_n);
+        for (k, mut row) in rows.into_iter().enumerate() {
+            row.compact();
+            self.scrollback.insert(at + k, std::sync::Arc::new(row));
+        }
+        self.first_line = self.first_line + delete - inserted;
+        if self.scrollback_offset > 0 && at < len_before && at >= view_top {
+            let grown = self.scrollback_offset + usize::try_from(inserted).unwrap_or(0);
+            self.scrollback_offset = grown.saturating_sub(delete_n);
+        }
+        while self.scrollback.len() > self.scrollback_len {
+            self.evict_front();
+        }
+        self.scrollback_offset = self.scrollback_offset.min(self.scrollback.len());
+        Ok(HistoryEdit { line, deleted: delete, inserted })
     }
 
     pub fn frozen(&self) -> bool {

@@ -633,6 +633,103 @@ impl Screen {
         }
     }
 
+    /// The number of the oldest retained history row of the normal screen
+    /// (`#{history_first_line}`), or of its top row when there is no history.
+    /// Numbers count from [`crate::grid::HISTORY_LINE_BASE`] and stay with a
+    /// row for as long as it is retained.
+    #[must_use]
+    pub fn history_first_line(&self) -> u64 {
+        self.grid.first_line()
+    }
+
+    /// The number of the normal screen's top row, one past the newest history
+    /// row (`#{history_end_line}`).
+    #[must_use]
+    pub fn history_end_line(&self) -> u64 {
+        self.grid.history_end_line()
+    }
+
+    /// `insert-history`: put the lines of `text` into the normal screen's
+    /// history before row `line`, after removing `delete` rows there (a
+    /// replacement).  Each LF (or CR LF) separated line becomes one row, or
+    /// several when it is wider than the screen, wrapped as printing it would
+    /// wrap it.  SGR and OSC 8 are read; every other control and sequence is
+    /// left out, as the rows are history, not a screen.  Rows from `line` on
+    /// and the screen keep their numbers.  At most `max_rows` rows go in.
+    pub fn insert_history(
+        &mut self,
+        line: u64,
+        delete: u64,
+        text: &str,
+        max_rows: usize,
+    ) -> Result<crate::grid::HistoryEdit, crate::grid::HistoryEditError> {
+        let cols = self.grid.size().cols;
+        let mut rows = history_rows_from_text(text, cols, max_rows);
+        // The scratch parser's hyperlink ids, into this screen's table.
+        for (row, links) in &mut rows {
+            for (col, uri) in links.drain(..) {
+                let id = self.intern_hyperlink(&uri);
+                if let Some(cell) = row.get_mut(col) {
+                    cell.set_hyperlink_id(id);
+                }
+            }
+        }
+        let rows = rows.into_iter().map(|(row, _)| row).collect();
+        let edit = self.grid.edit_history(line, delete, rows)?;
+        self.renumber_history_images(edit);
+        Ok(edit)
+    }
+
+    /// `delete-history`: remove `count` rows of the normal screen's history
+    /// from row `line` on.  Rows after them and the screen keep their numbers.
+    pub fn delete_history(
+        &mut self,
+        line: u64,
+        count: u64,
+    ) -> Result<crate::grid::HistoryEdit, crate::grid::HistoryEditError> {
+        let edit = self.grid.edit_history(line, count, Vec::new())?;
+        self.renumber_history_images(edit);
+        Ok(edit)
+    }
+
+    /// The normal screen's images after a history edit: one whose rows meet
+    /// the removed ones, or that the inserted rows would split, goes; an older
+    /// one moves with the older rows; one that went past `history-limit`
+    /// goes, as `prune_images` judges it.
+    fn renumber_history_images(&mut self, edit: crate::grid::HistoryEdit) {
+        let crate::grid::HistoryEdit { line, deleted, inserted } = edit;
+        let first_line = self.grid.first_line();
+        self.sixel_images.retain_mut(|img| {
+            if img.on_alt {
+                return true;
+            }
+            let top = img.anchor_line;
+            let bottom = top + u64::from(img.cell_height);
+            let meets_removed = deleted > 0 && top < line + deleted && bottom > line;
+            let split = inserted > 0 && top < line && bottom > line;
+            if meets_removed || split {
+                return false;
+            }
+            if bottom <= line {
+                img.anchor_line = top + deleted - inserted;
+            }
+            img.anchor_line + u64::from(img.cell_height) > first_line
+        });
+    }
+
+    /// The id `uri` has in this screen's hyperlink table, added if new.
+    fn intern_hyperlink(&mut self, uri: &str) -> u32 {
+        let pos = self.hyperlinks.iter().position(|u| u == uri);
+        let id = pos.map_or_else(
+            || {
+                self.hyperlinks.push(uri.to_string());
+                self.hyperlinks.len()
+            },
+            |p| p + 1,
+        );
+        u32::try_from(id).unwrap_or(0)
+    }
+
     /// Reset the screen for a new process while KEEPING the main grid's
     /// history, the way tmux's `screen_reinit` (screen.c) does when
     /// `respawn-pane` / `respawn-window` reuse a pane (spawn.c, psmux issue
@@ -3434,6 +3531,105 @@ impl Screen {
 
 /// Every eighth column from column 8, as tmux's `screen_reset_tabs` sets them
 /// (screen.c:190-202 at tag 3.8).
+/// The rows `insert-history` puts in for `text`, each with the hyperlinks
+/// its cells point at (column, URI), read with a scratch parser `cols` wide
+/// so that wrapping, wide characters and SGR come out as printing the text
+/// would make them.  At most `max_rows` rows.
+fn history_rows_from_text(
+    text: &str,
+    cols: u16,
+    max_rows: usize,
+) -> Vec<(crate::row::Row, Vec<(u16, String)>)> {
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if text.ends_with('\n') {
+        lines.pop();
+    }
+    let mut scratch = crate::Parser::new(1, cols.max(1), max_rows);
+    for line in lines {
+        if scratch.screen().grid.scrollback_filled() >= max_rows {
+            break;
+        }
+        // Each line starts from the default rendition and no link.
+        scratch.process(b"\x1b[m\x1b]8;;\x1b\\");
+        scratch.process(history_text_kept(line.strip_suffix('\r').unwrap_or(line)).as_bytes());
+        scratch.process(b"\r\n");
+    }
+    let screen = scratch.screen_mut();
+    let history = screen.grid.take_scrollback();
+    history
+        .into_iter()
+        .take(max_rows)
+        .map(|row| {
+            let row = std::sync::Arc::try_unwrap(row).unwrap_or_else(|shared| (*shared).clone());
+            let mut links = Vec::new();
+            for col in 0..row.cols() {
+                if let Some(cell) = row.get(col) {
+                    let id = cell.hyperlink_id();
+                    if id != 0 {
+                        if let Some(uri) = screen.hyperlink_uri(id) {
+                            links.push((col, uri.to_string()));
+                        }
+                    }
+                }
+            }
+            (row, links)
+        })
+        .collect()
+}
+
+/// What of one `insert-history` line is kept: text, tabs, SGR (`CSI ... m`)
+/// and OSC 8 hyperlinks.  Every other control character and sequence is left
+/// out, so nothing can move the scratch parser's cursor or clear its row.
+fn history_text_kept(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                Some('[') => {
+                    let mut seq = String::from("\x1b[");
+                    let mut last = None;
+                    for d in chars.by_ref() {
+                        seq.push(d);
+                        if ('\x40'..='\x7e').contains(&d) {
+                            last = Some(d);
+                            break;
+                        }
+                    }
+                    if last == Some('m') {
+                        out.push_str(&seq);
+                    }
+                }
+                Some(']') => {
+                    let mut body = String::new();
+                    while let Some(d) = chars.next() {
+                        if d == '\x07' {
+                            break;
+                        }
+                        if d == '\x1b' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                        body.push(d);
+                    }
+                    if body.starts_with("8;") {
+                        out.push_str("\x1b]");
+                        out.push_str(&body);
+                        out.push_str("\x1b\\");
+                    }
+                }
+                _ => {}
+            },
+            '\t' => out.push('\t'),
+            c if (c as u32) < 0x20 || c == '\x7f' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn default_tabs(cols: u16) -> Vec<bool> {
     (0..cols).map(|col| col != 0 && col % 8 == 0).collect()
 }

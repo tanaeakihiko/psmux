@@ -215,3 +215,7 @@ path = "tests/host_notifications.rs"
 [[test]]
 name = "clear_history"
 path = "tests/clear_history.rs"
+
+[[test]]
+name = "history_edit"
+path = "tests/history_edit.rs"

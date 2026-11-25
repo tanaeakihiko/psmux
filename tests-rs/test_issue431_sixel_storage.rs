@@ -43,7 +43,7 @@ fn add_image_sets_anchor_and_id() {
     assert_eq!(imgs.len(), 1);
     let img = &imgs[0];
     assert_eq!(img.id, id);
-    assert_eq!(img.anchor_line, 4, "no scrollback => abs line == cursor row");
+    assert_eq!(img.anchor_line - p.screen().history_first_line(), 4, "no scrollback => abs line == cursor row");
     assert_eq!(img.anchor_col, 2);
     assert!(!img.on_alt, "added on the main grid");
 
@@ -61,7 +61,7 @@ fn image_pruned_when_anchor_scrolls_off_scrollback() {
     p.process(b"\x1b[1;1H");
     let id1 = p.screen_mut().add_image(mk_image(10, 20)); // 1 cell tall
     assert_eq!(p.screen().images().len(), 1);
-    assert_eq!(p.screen().images()[0].anchor_line, 0);
+    assert_eq!(p.screen().images()[0].anchor_line, p.screen().history_first_line());
 
     // Scroll well past the scrollback cap so first_line advances beyond
     // anchor_line + cell_height (== 1).
