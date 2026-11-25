@@ -211,3 +211,7 @@ version = "0.4.4"
 [[test]]
 name = "host_notifications"
 path = "tests/host_notifications.rs"
+
+[[test]]
+name = "clear_history"
+path = "tests/clear_history.rs"

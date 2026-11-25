@@ -4799,7 +4799,8 @@ pub enum CtrlReq {
     },
     SuspendClient,
     CopyModePageUp,
-    ClearHistory,
+    /// `clear-history`; true with `-H`, which also forgets the hyperlinks.
+    ClearHistory(bool),
     /// `send-keys -R`: reset the target pane's terminal state as RIS does
     /// (tmux colour_palette_clear plus input_reset(wp->ictx, 1)), sending
     /// the program nothing.
