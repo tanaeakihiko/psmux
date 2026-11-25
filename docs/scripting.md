@@ -119,6 +119,32 @@ The command prompt keeps its own history, which is managed by `show-prompt-histo
 `clear-prompt-history`. Those are server side commands, not CLI commands. See
 [Prompt History](#prompt-history) below.
 
+## Editing a Pane's History
+
+psmux extensions; tmux has no command that edits a pane's history. Each history row has a number: `#{history_first_line}` is the oldest retained row's and `#{history_end_line}` the screen's top row's, one past the newest history row. Read both in one `display -p` and they agree.
+
+```powershell
+# The numbers, and the rows with their numbers (number TAB text; -e keeps the colours)
+psmux display -p '#{history_first_line} #{history_end_line}'
+psmux show-history -S 1099511627776 -E 1099511627780
+
+# Put the lines of a buffer in before a row; #{history_end_line} adds them to the end
+$end = psmux display -p '#{history_end_line}'
+psmux set-buffer -b note "--- build done ---"
+psmux insert-history -b note -l $end
+
+# Replace two rows with the buffer's lines, or remove three rows
+psmux insert-history -b note -d 2 -l 1099511627790
+psmux delete-history -n 3 -l 1099511627790
+```
+
+- A row keeps its number for as long as it is retained. An edit keeps the numbers of the rows from the edit point on and of the screen, and moves the older rows' numbers, so a number a script read before is still the same row after an edit or after more output.
+- Only the history is edited, never the screen the program in the pane draws. On the alternate screen it is the normal screen's history.
+- Each line of the buffer is one row, wrapped at the pane's width as printing it would wrap it. SGR colours and OSC 8 links are kept; every other control and escape sequence is left out.
+- The pane's live history is edited. Copy mode, if it is up, keeps showing what it showed and has the edit once it is entered again.
+- One `insert-history` takes at most `history-limit` rows (the newest of them) and 16 MB of text, and the history's oldest rows go past `history-limit` as they do when output scrolls.
+- A number outside the history fails with `line out of range: N` at exit 1.
+
 ## Pane Layout
 
 ```powershell

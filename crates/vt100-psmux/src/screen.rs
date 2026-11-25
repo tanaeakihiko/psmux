@@ -655,7 +655,8 @@ impl Screen {
     /// several when it is wider than the screen, wrapped as printing it would
     /// wrap it.  SGR and OSC 8 are read; every other control and sequence is
     /// left out, as the rows are history, not a screen.  Rows from `line` on
-    /// and the screen keep their numbers.  At most `max_rows` rows go in.
+    /// and the screen keep their numbers.  At most `max_rows` rows go in,
+    /// the last ones, as output scrolling past `history-limit` keeps the newest.
     pub fn insert_history(
         &mut self,
         line: u64,
@@ -3534,7 +3535,7 @@ impl Screen {
 /// The rows `insert-history` puts in for `text`, each with the hyperlinks
 /// its cells point at (column, URI), read with a scratch parser `cols` wide
 /// so that wrapping, wide characters and SGR come out as printing the text
-/// would make them.  At most `max_rows` rows.
+/// would make them.  Only the last `max_rows` rows are kept.
 fn history_rows_from_text(
     text: &str,
     cols: u16,
@@ -3545,10 +3546,9 @@ fn history_rows_from_text(
         lines.pop();
     }
     let mut scratch = crate::Parser::new(1, cols.max(1), max_rows);
+    // The scratch parser's own history limit keeps the newest `max_rows`
+    // rows, as output that scrolls past history-limit would.
     for line in lines {
-        if scratch.screen().grid.scrollback_filled() >= max_rows {
-            break;
-        }
         // Each line starts from the default rendition and no link.
         scratch.process(b"\x1b[m\x1b]8;;\x1b\\");
         scratch.process(history_text_kept(line.strip_suffix('\r').unwrap_or(line)).as_bytes());
@@ -3558,7 +3558,6 @@ fn history_rows_from_text(
     let history = screen.grid.take_scrollback();
     history
         .into_iter()
-        .take(max_rows)
         .map(|row| {
             let row = std::sync::Arc::try_unwrap(row).unwrap_or_else(|shared| (*shared).clone());
             let mut links = Vec::new();

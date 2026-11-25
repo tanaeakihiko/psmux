@@ -223,6 +223,7 @@ These commands exist in psmux but not in tmux. The "In control mode" column matt
 | `claim-session` | No | Internal warm pool claim used during session startup |
 | `set-pane-title <title>` | No | Set the title of the current pane |
 | `toggle-sync` | No | Toggle synchronized input across all panes in a window |
+| `show-history`, `insert-history`, `delete-history` | No | Read and edit a pane's history by row number ([scripting.md](scripting.md#editing-a-panes-history)) |
 
 `run-command` is the escape hatch, but it only reaches commands that the config file layer also implements, so `run-command toggle-sync` works while `run-command send-text hello` does not. `dump-layout`, `list-tree`, `send-text`, `set-pane-title` and `claim-session` are reachable only over a raw socket connection or from a key binding, and `send-paste` additionally from the CLI.
 

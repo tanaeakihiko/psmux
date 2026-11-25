@@ -105,10 +105,10 @@ fn the_limit_holds() {
     let t = texts(&mut p);
     assert_eq!(t.len(), 6);
     assert_eq!(t[3..], ["a", "b", "c"]);
-    // max_rows bounds one insert.
+    // max_rows bounds one insert, keeping the newest rows.
     let end = p.screen().history_end_line();
     p.screen_mut().insert_history(end, 0, "1\n2\n3\n4", 2).unwrap();
-    assert_eq!(texts(&mut p)[4..], ["1", "2"]);
+    assert_eq!(texts(&mut p)[4..], ["3", "4"]);
 }
 
 #[test]

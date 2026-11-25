@@ -33,6 +33,8 @@ pub const SUPPORTED: &[&str] = &[
     "swap-pane", "swapp",
     "respawn-pane", "respawnp",
     "clear-history", "clearhist",
+    // psmux extensions that read and edit a pane's history.
+    "show-history", "insert-history", "delete-history",
     "respawn-window", "respawnw",
     "resize-window", "resizew",
     "find-window", "findw",

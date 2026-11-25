@@ -3459,6 +3459,10 @@ mod test_copy_mode_snapshot;
 mod test_clear_history_keeps_screen;
 
 #[cfg(test)]
+#[path = "../tests-rs/test_history_edit_commands.rs"]
+mod test_history_edit_commands;
+
+#[cfg(test)]
 #[path = "../tests-rs/test_copy_cancel_stale_state.rs"]
 mod tests_copy_cancel_stale_state;
 

@@ -42,6 +42,7 @@ This is the reference for the commands **psmux itself** accepts and the flags **
 | `copy-mode` | *(none)* | `deHqut:` | CLI, SRV, CFG, CTL |
 | `customize-mode` | *(none)* | none | CLI, SRV, CFG |
 | `delete-buffer` | `deleteb` | `b:` | CLI, SRV, CFG |
+| `delete-history` | *(none)* | `l:n:t:` | CLI, SRV |
 | `detach-client` | `detach` | `aPE:s:t:` | CLI, SRV, CFG, CTL |
 | `display-menu` | `menu` | `T:x:y:` | CLI, SRV, CFG |
 | `display-message` | `display` | `pFd:I:t:` | CLI, SRV, CFG, CTL |
@@ -52,6 +53,7 @@ This is the reference for the commands **psmux itself** accepts and the flags **
 | `find-window` | `findw` | none that take effect | CLI, SRV, CFG |
 | `has-session` | `has` | `t:` | CLI, SRV, CFG, CTL |
 | `if-shell` | `if` | `bFt:` | CLI, SRV, CFG |
+| `insert-history` | *(none)* | `b:d:l:t:` | CLI, SRV |
 | `join-pane` | `joinp` | `dhvs:t:` | CLI, SRV, CFG |
 | `kill-pane` | `killp` | `af:t:` | CLI, SRV, CFG, CTL |
 | `kill-server` | *(none)* | `a` (psmux extension) | CLI, SRV, CFG, CTL |
@@ -108,6 +110,7 @@ This is the reference for the commands **psmux itself** accepts and the flags **
 | `set-pane-title` | *(none)* | none, takes the title as positional arguments | SRV |
 | `set-window-option` | `setw` | `guaqopswUt:` plus `--` | CLI, SRV, CFG, CTL |
 | `show-buffer` | `showb` | `b:` | CLI, SRV, CFG, CTL |
+| `show-history` | *(none)* | `eE:S:t:` | CLI, SRV |
 | `show-environment` | `showenv` | `gsht:` | CLI, SRV, CFG, CTL |
 | `show-hooks` | *(none)* | `gpwt:` | CLI, SRV, CFG, CTL |
 | `show-messages` | `showmsgs` | none | CLI, SRV, CFG, CTL |
@@ -366,6 +369,12 @@ A psmux extension that creates a pane floating above the tiled layout.
 **clear-history** (`clearhist`)
 - Boolean: `-H` (also remove all hyperlinks)
 - Value: `-t` (target pane)
+
+**show-history**, **insert-history**, **delete-history**
+- psmux extensions; tmux has no command that edits a pane's history. They work by history row number: `#{history_first_line}` is the oldest retained row's, `#{history_end_line}` the screen's top row's (one past the newest history row). A row keeps its number for as long as it is retained, and an edit keeps the numbers of the rows from the edit point on and of the screen (the older rows' numbers move), so a number read before an edit or before more output stays good. See [scripting.md](scripting.md#editing-a-panes-history).
+- `show-history`: Boolean `-e` (colours, as `capture-pane -e`); Value `-S`, `-E` (first and last row number, cut to the history), `-t`. Prints one `number TAB text` line per row.
+- `insert-history`: Value `-l` (required: the row number to insert before; `#{history_end_line}` adds to the end), `-b` (buffer, default the newest), `-d` (rows to remove at `-l` first, a replacement), `-t`.
+- `delete-history`: Value `-l` (required), `-n` (rows, default 1), `-t`.
 
 **list-panes** (`lsp`)
 - Boolean: `-a` (all sessions), `-s` (session scope)
