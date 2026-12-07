@@ -303,6 +303,22 @@ pub(crate) fn kill_pty_child(child: &mut dyn portable_pty::Child) {
     panic!("a test pty child did not report exit within 5s of kill()");
 }
 
+/// The directory a new SESSION starts in for `new-session -c <dir>` (or the
+/// client's own folder when there is no `-c`): `dir` itself when it is a
+/// directory, otherwise the same home fallback `new-window`, `split-window`
+/// and `respawn-pane` get from [`usable_start_dir`] (#1152). tmux does the
+/// same for every command (spawn.c: chdir to the requested directory, else
+/// home, else `/`), and accepts the missing directory at exit 0.
+///
+/// An existing directory is taken as it is, UNC paths included, which is what
+/// the server did before; only a directory that does not exist changes.
+pub fn session_start_dir(dir: &str) -> Option<std::path::PathBuf> {
+    if !dir.is_empty() && std::path::Path::new(dir).is_dir() {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    usable_start_dir(dir)
+}
+
 /// Resolve a `-c` start-dir to one a freshly spawned pane shell can actually
 /// enter, falling back to the user's home directory when it cannot.
 ///
@@ -717,6 +733,11 @@ pub struct ClaimArgs {
     /// that predates this flag; it parses `-E` as an unknown flag and its value
     /// as a third positional, which it ignores.
     pub env_inline: Option<String>,
+    /// `-x` / `-y`: the `new-session -x W -y H` size of a held claim
+    /// (#1149). The claimed session takes it as its default size, as a cold
+    /// spawn does with `server --init-size`, so later windows are made at it.
+    pub width: Option<u16>,
+    pub height: Option<u16>,
 }
 
 /// Split a `claim-session` line into its positionals and its flags.
@@ -748,6 +769,12 @@ pub fn parse_claim_args_full(args: &[&str]) -> ClaimArgs {
         }
         if a == "-E" {
             parsed.env_inline = args.get(i + 1).map(|s| (*s).to_string());
+            i += 2;
+            continue;
+        }
+        if a == "-x" || a == "-y" {
+            let v = args.get(i + 1).and_then(|s| s.parse::<u16>().ok()).filter(|v| *v > 0);
+            if a == "-x" { parsed.width = v; } else { parsed.height = v; }
             i += 2;
             continue;
         }
@@ -1619,7 +1646,11 @@ pub fn display_verbose_trace(template: &str, result: &str) -> String {
     format!("# expanding format: {}\n# result is: {}\n", template, result)
 }
 
-/// Encode a string the way tmux encodes the stdout of `display-message -p`.
+/// Encode a string the way tmux 3.4 and 3.5 encoded the stdout of
+/// `display-message -p`. Since #1151 psmux prints `display-message -p`
+/// verbatim, as tmux 3.6 and later do (5fd45b38 "Do not strvis output to
+/// terminal from commands."); this encoder is still used to show a bad name
+/// inside an error message.
 ///
 /// `display-message` prints through `server_client_print(tc, 0, evb)`
 /// (cmd-display-message.c:152), and the `parse == 0` arm always runs
@@ -1708,3 +1739,7 @@ mod test_issue750_prompt_emoji_width;
 #[cfg(test)]
 #[path = "../tests-rs/test_forward_split_word.rs"]
 mod tests_forward_split_word;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue1152_session_start_dir.rs"]
+mod tests_issue1152_session_start_dir;

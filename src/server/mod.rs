@@ -435,6 +435,76 @@ fn spawn_plugin_scripts(app: &mut AppState) -> Vec<std::process::Child> {
 /// env-shim, in that order.
 type SpawnInputs = (String, bool, bool, bool, bool);
 
+/// Adopt the claiming client's environment, then reload the config over
+/// a reset of what it derives (key tables, hooks): what a claim does so the
+/// standby becomes what a cold spawn from that client would be. Returns the
+/// spawn inputs the standby booted with, whether the environment changed and
+/// whether PATH did. Run by the claim, or earlier by `claim-prepare` (#1147).
+fn claim_adopt_env_and_load_config(app: &mut AppState, env_bytes: Option<&[u8]>, env_file: Option<&str>) -> (SpawnInputs, bool, bool) {
+    let mut env_adopted = false;
+    let mut path_changed = false;
+    let env_plan = match (env_bytes, env_file) {
+        // The block came inline (`-E`): the file the client also
+        // wrote for older standbys is not opened at all.
+        (Some(bytes), _) => Some(crate::client_env::adopt_from_bytes(bytes)),
+        (None, Some(envf)) => Some(crate::client_env::adopt_from_file(envf)),
+        (None, None) => None,
+    };
+    if let Some(plan) = env_plan {
+        env_adopted = !plan.is_empty();
+        path_changed = plan.touches("PATH");
+        warm_debug(&format!(
+            "CLAIM: env adopt set={} removed={}",
+            plan.set.len(),
+            plan.remove.len()
+        ));
+    }
+    // Update env so run-shell/hooks from this server target the new name
+    env::set_var("PSMUX_TARGET_SESSION", app.port_file_base());
+    // Job children (run-shell, if-shell, #(), popups) get $TMUX (#804).
+    crate::commands::publish_job_env(app.control_port, app.socket_name.as_deref());
+    // Re-load user config so the claimed session reflects the
+    // current config file.  The warm server loaded config at
+    // its own startup, but the user may have changed their
+    // config since then (or the warm server was spawned by a
+    // different session with a different PSMUX_CONFIG_FILE).
+    // Clear config-derived state first so the reload is authoritative:
+    // hooks removed from the config drop out, and `set-hook -a`
+    // append hooks don't stack a second copy onto the warm server's.
+    app.key_tables.clear();
+    app.hooks.clear();
+    app.defaults_suppressed = false;
+    crate::config::populate_default_bindings(app);
+    // What this standby booted with: the shell, and the
+    // options its init script and environment were made from.
+    // Its window 0 pane and every spare in its pool are already
+    // running with them.
+    let spawn_at_boot = pool_spawn_inputs(app);
+    load_config(app);
+    (spawn_at_boot, env_adopted, path_changed)
+}
+
+/// The claim's environment and config step: [`claim_adopt_env_and_load_config`],
+/// unless `claim-prepare` already did it for a `start-server` command list
+/// (#1147). Then reloading would wipe what that list set (bind-key, set-hook,
+/// `set -g` of an option the config also sets) before its `new-session`, so
+/// only the session's new name is published to job children.
+fn claim_config_step(app: &mut AppState, env_bytes: Option<&[u8]>, env_file: Option<&str>) -> (SpawnInputs, bool, bool) {
+    match app.claim_prepared.take() {
+        Some(prepared) => {
+            warm_debug("CLAIM: prepared by claim-prepare; config not reloaded");
+            if let Some(f) = env_file {
+                // The client still wrote it for an older standby.
+                let _ = std::fs::remove_file(f);
+            }
+            env::set_var("PSMUX_TARGET_SESSION", app.port_file_base());
+            crate::commands::publish_job_env(app.control_port, app.socket_name.as_deref());
+            prepared
+        }
+        None => claim_adopt_env_and_load_config(app, env_bytes, env_file),
+    }
+}
+
 /// What a spare shell in the pool was spawned with, of the options a config
 /// file can change: warm_pane_sync::for_option_change respawns the pool for
 /// each of them.
@@ -3129,7 +3199,12 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
     // inherits it — which is what makes an attached client's new-window/split
     // open in the session start directory, while preserving the warm-pane fast
     // path (warm panes are replenished in this same directory).
-    if let Some(ref dir) = start_dir { env::set_current_dir(dir).ok(); }
+    // A -c directory that does not exist falls back to home, as new-window,
+    // split-window and tmux do (#1152); changing into it used to fail
+    // quietly and leave the session in the caller's folder.
+    if let Some(dir) = start_dir.as_deref().and_then(crate::util::session_start_dir) {
+        env::set_current_dir(dir).ok();
+    }
     let create_result = if let Some((wp, boot)) = boot_command_pane.take() {
         crate::pane::adopt_boot_pane(&mut app, wp, &boot);
         Ok(())
@@ -5428,6 +5503,12 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                                                 // console-wide CTRL_C_EVENT that aborts a
                                                 // booting WSL launch (#579).
                                                 if ctrl == 0x03 {
+                                                    // Issue #1156: in plain pane input the router may hand
+                                                    // back a press that waits for conhost's own CTRL_C_EVENT
+                                                    // from the byte (it holds the console lock meanwhile, so
+                                                    // only that mode, where writing the byte takes no lock).
+                                                    let verify = matches!(app.mode, Mode::Passthrough);
+                                                    let mut press = None;
                                                     if let Some(win) = app.windows.get_mut(app.active_idx) {
                                                         // The console signal bypasses the pane
                                                         // writer, so it needs the input-off gate
@@ -5437,11 +5518,13 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                                                                 p.child_pid = crate::platform::mouse_inject::get_child_pid(&*p.child);
                                                             }
                                                             if let Some(pid) = p.child_pid {
-                                                                crate::platform::mouse_inject::send_ctrl_c_event(pid, false);
+                                                                let pr = crate::platform::mouse_inject::send_ctrl_c_event(pid, false);
+                                                                if verify { press = Some(pr); }
                                                             }
                                                         }
                                                     }
                                                     send_text_to_active(&mut app, &String::from(ctrl as char))?;
+                                                    if let Some(press) = press { press.byte_written(); }
                                                 } else if !crate::input::active_pane_host_parses_win32_input(&mut app) {
                                                     // Issue #845: this pane's console host
                                                     // predates win32 input mode (it never
@@ -6029,7 +6112,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     meta_dirty = true;
                     hook_event = Some("after-rename-session");
                 }
-                CtrlReq::ClaimSession(name, client_cwd, client_priority, client_env_file, client_window_name, client_env_bytes, resp) => {
+                CtrlReq::ClaimSession(name, client_cwd, client_priority, client_env_file, client_window_name, client_env_bytes, claim_size, resp) => {
                     // Guard against clobbering an already-claimed session. Under
                     // rapid `new-session`, a stale __warm__.port (or OS ephemeral
                     // port reuse) can route a claim to a server that has ALREADY
@@ -6151,7 +6234,13 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // in the right directory.  A clear screen command is
                     // chained after cd so the user never sees the injected
                     // command or its echo.
-                    if let Some(ref cwd) = client_cwd {
+                    // A -c directory that does not exist lands in home, the
+                    // same as the cold path and new-window (#1152).
+                    let claim_dir = client_cwd
+                        .as_deref()
+                        .and_then(crate::util::session_start_dir)
+                        .map(|d| d.to_string_lossy().into_owned());
+                    if let Some(ref cwd) = claim_dir {
                         let cwd_path = std::path::Path::new(cwd);
                         if cwd_path.is_dir() {
                             let server_cwd_differs = env::current_dir()
@@ -6194,46 +6283,11 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // config-derived variables (PSMUX_CURSOR_STYLE, anything
                     // `set-environment` plants) win over the client's, and
                     // before PSMUX_TARGET_SESSION is re-asserted just below.
-                    let mut env_adopted = false;
-                    let mut path_changed = false;
-                    let env_plan = match (client_env_bytes.as_deref(), client_env_file.as_deref()) {
-                        // The block came inline (`-E`): the file the client also
-                        // wrote for older standbys is not opened at all.
-                        (Some(bytes), _) => Some(crate::client_env::adopt_from_bytes(bytes)),
-                        (None, Some(envf)) => Some(crate::client_env::adopt_from_file(envf)),
-                        (None, None) => None,
-                    };
-                    if let Some(plan) = env_plan {
-                        env_adopted = !plan.is_empty();
-                        path_changed = plan.touches("PATH");
-                        warm_debug(&format!(
-                            "CLAIM: env adopt set={} removed={}",
-                            plan.set.len(),
-                            plan.remove.len()
-                        ));
-                    }
-                    // Update env so run-shell/hooks from this server target the new name
-                    env::set_var("PSMUX_TARGET_SESSION", app.port_file_base());
-                    // Job children (run-shell, if-shell, #(), popups) get $TMUX (#804).
-                    crate::commands::publish_job_env(app.control_port, app.socket_name.as_deref());
-                    // Re-load user config so the claimed session reflects the
-                    // current config file.  The warm server loaded config at
-                    // its own startup, but the user may have changed their
-                    // config since then (or the warm server was spawned by a
-                    // different session with a different PSMUX_CONFIG_FILE).
-                    // Clear config-derived state first so the reload is authoritative:
-                    // hooks removed from the config drop out, and `set-hook -a`
-                    // append hooks don't stack a second copy onto the warm server's.
-                    app.key_tables.clear();
-                    app.hooks.clear();
-                    app.defaults_suppressed = false;
-                    crate::config::populate_default_bindings(&mut app);
-                    // What this standby booted with: the shell, and the
-                    // options its init script and environment were made from.
-                    // Its window 0 pane and every spare in its pool are already
-                    // running with them.
-                    let spawn_at_boot = pool_spawn_inputs(&app);
-                    load_config(&mut app);
+                    // A standby that `claim-prepare` readied for a start-server
+                    // command list (#1147) did this step then, before the list
+                    // ran: doing it again would wipe what the list set.
+                    let (spawn_at_boot, env_adopted, path_changed) =
+                        claim_config_step(&mut app, client_env_bytes.as_deref(), client_env_file.as_deref());
                     // Re-seed update-environment from the adopted (claiming
                     // client's) environment, replacing the standby's seed (#775).
                     {
@@ -6282,6 +6336,18 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         if let Err(e) = respawn_active_pane(&mut app, Some(&*pty_system), None, true, None, false, &[]) {
                             warm_debug(&format!("CLAIM: window 0 respawn failed: {}", e));
                         }
+                    }
+                    // `new-session -x W -y H` on a held claim (#1149): the
+                    // size a cold spawn takes from `--init-size` before its
+                    // first pane, where every later window is sized from. The
+                    // client resizes window 0 itself (held_claim_followups).
+                    if claim_size.0.is_some() || claim_size.1.is_some() {
+                        let w = claim_size.0.unwrap_or(app.client_area.width);
+                        let h = claim_size.1.unwrap_or(app.client_area.height);
+                        let area = Rect { x: 0, y: 0, width: w, height: h };
+                        app.client_area = area;
+                        app.last_window_area = area;
+                        warm_debug(&format!("CLAIM: size -> {}x{}", w, h));
                     }
                     // Config may set pane-border-status (#288)
                     resize_all_panes(&mut app);
@@ -6337,7 +6403,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // refill; no other request runs in between.
                     if respawn.window0_after_reply {
                         warm_debug("CLAIM: PATH changed by the claim; respawning window 0");
-                        let respawn_dir = client_cwd
+                        let respawn_dir = claim_dir
                             .as_deref()
                             .filter(|c| std::path::Path::new(c).is_dir());
                         if let Err(e) = respawn_active_pane(&mut app, Some(&*pty_system), respawn_dir, true, None, false, &[]) {
@@ -6369,6 +6435,31 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     drop(spawn_plugin_scripts(&mut app));
                     start_startup_config_job(&mut app);
                     hook_event = Some("after-rename-session");
+                    }
+                }
+                CtrlReq::ClaimPrepare(env_bytes, resp) => {
+                    // `start-server` with a command list (#1147): tmux loads
+                    // the config when its server starts and runs the list on
+                    // that server after it. A claim reloads the config over a
+                    // reset of key tables and hooks, which wiped everything the
+                    // list added before its `new-session`. Do that step now,
+                    // once, before the list runs; the claim then skips it. A
+                    // standby already prepared is a running server whose
+                    // config is loaded: preparing it again would be a reload.
+                    if app.session_name != "__warm__" {
+                        let _ = resp.send("ERR: not a warm server
+".to_string());
+                    } else {
+                        if app.claim_prepared.is_none() {
+                            let prepared = claim_adopt_env_and_load_config(&mut app, env_bytes.as_deref(), None);
+                            write_config_warnings_log(&app.config_warnings);
+                            warm_debug(&format!("CLAIM-PREPARE: config loaded, spawn inputs {:?}", prepared.0));
+                            app.claim_prepared = Some(prepared);
+                            meta_dirty = true;
+                            state_dirty = true;
+                        }
+                        let _ = resp.send("OK
+".to_string());
                     }
                 }
                 CtrlReq::SwapPane(dir) => {
@@ -10127,6 +10218,9 @@ mod test_issue658_nc_decision;
 #[cfg(test)]
 #[path = "../../tests-rs/test_issue674_claim_window_name.rs"]
 mod test_issue674_claim_window_name;
+#[cfg(test)]
+#[path = "../../tests-rs/test_issue1147_1149_claim.rs"]
+mod test_issue1147_1149_claim;
 
 #[cfg(test)]
 #[path = "../../tests-rs/test_issue677_warm_spawn_lock.rs"]
