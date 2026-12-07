@@ -316,10 +316,26 @@ pub enum TerminalQuery {
     Da2,
     /// Device status.
     DsrStatus,
-    /// Private mode status.
-    DecrqmPrivate(u16),
-    /// ANSI mode status.
-    DecrqmAnsi(u16),
+    /// Private mode status (`CSI ? Ps $ p`).
+    DecrqmPrivate {
+        /// The mode asked about, 1 or more.
+        mode: u16,
+        /// The mode as the parser met the query, as tmux answers it
+        /// (`INPUT_CSI_QUERY_PRIVATE`, input.c:1651-1722 at tag 3.8): 1 set,
+        /// 2 reset, 4 permanently reset, 0 not known. `None` when the host
+        /// holds the answer: 2026, whose updates the host gates, and 12 when
+        /// the program set neither a cursor shape nor a blink, which the host
+        /// answers from its `cursor-style` option.
+        value: Option<u8>,
+    },
+    /// ANSI mode status (`CSI Ps $ p`).
+    DecrqmAnsi {
+        /// The mode asked about, 1 or more.
+        mode: u16,
+        /// The mode as the parser met the query: 1 set, 2 reset, 0 not known
+        /// (`INPUT_CSI_QUERY`, input.c:1638-1650 at tag 3.8).
+        value: u8,
+    },
     /// XTWINOPS pixel size report request (`CSI 14 t`, `15`, `16`).
     WindowReport(u16),
     /// XTVERSION (`CSI > q`, `CSI > 0 q`).
@@ -362,6 +378,16 @@ pub enum TerminalQuery {
         /// The query ended in BEL, not ST. See [`TerminalQuery::PaletteColour`].
         bel: bool,
     },
+    /// DECRQSS for the cursor style (`DCS $ q SP q ST`).
+    CursorStyle {
+        /// The style the program set with DECSCUSR as the parser met the
+        /// query, 1 to 6, or 0 when it set none or set 0, which the host
+        /// answers with its `cursor-style` option (`input_handle_decrqss`,
+        /// input.c:2571-2602 at tag 3.8).
+        style: u8,
+    },
+    /// Any other DECRQSS (`DCS $ q Pt ST`), a setting tmux does not report.
+    UnknownSetting,
     /// A palette colour (an `index ; ?` pair of an `OSC 4`), any index.
     PaletteColour {
         /// The palette index asked for, 0 to 255.

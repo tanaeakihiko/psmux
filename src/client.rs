@@ -28,6 +28,10 @@ use crate::pane_border::PaneBorderIndicators;
 /// border style, focus, title, and the pane's rendered rows.
 #[derive(serde::Deserialize, Clone, Default)]
 pub(crate) struct FloatJson {
+    /// The pane id, for the mouse events the client sends it.
+    #[serde(default)] pub id: usize,
+    /// Its program asked for the mouse (a tiled leaf's `wants_mouse`).
+    #[serde(default)] pub wants_mouse: bool,
     #[serde(default)] pub x: u16,
     #[serde(default)] pub y: u16,
     #[serde(default)] pub w: u16,
@@ -134,16 +138,67 @@ fn layout_default_status_line(
 /// Content rect of a float on screen: the same placement and border inset
 /// `render_float_overlays` draws it with. `None` for a float too small to draw.
 pub(crate) fn float_inner_rect(content_chunk: Rect, fl: &FloatJson) -> Option<Rect> {
-    if fl.w < 2 || fl.h < 2 { return None; }
-    let w = fl.w.min(content_chunk.width);
-    let h = fl.h.min(content_chunk.height);
-    let x = content_chunk.x + fl.x.min(content_chunk.width.saturating_sub(w));
-    let y = content_chunk.y + fl.y.min(content_chunk.height.saturating_sub(h));
+    let outer = float_outer_rect(content_chunk, fl)?;
     if fl.border == "none" {
-        Some(Rect { x, y, width: w, height: h })
+        Some(outer)
     } else {
-        Some(Rect { x: x + 1, y: y + 1, width: w.saturating_sub(2), height: h.saturating_sub(2) })
+        Some(Rect { x: outer.x + 1, y: outer.y + 1, width: outer.width.saturating_sub(2), height: outer.height.saturating_sub(2) })
     }
+}
+
+/// Outer rect of a float on screen, border included, where
+/// `render_float_overlays` draws it (`floating::screen_rect`).
+pub(crate) fn float_outer_rect(content_chunk: Rect, fl: &FloatJson) -> Option<Rect> {
+    let (x, y, w, h) = crate::floating::screen_rect(fl.x, fl.y, fl.w, fl.h, content_chunk.width, content_chunk.height)?;
+    Some(Rect { x: content_chunk.x + x, y: content_chunk.y + y, width: w, height: h })
+}
+
+/// A left button gesture that began on a floating pane (see `float_gesture`
+/// in the client loop).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FloatGesture {
+    Inside { id: usize, origin: (u16, u16) },
+    Border,
+}
+
+/// What a pointer at screen cell `(col, row)` is on, of the floating panes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FloatUnder {
+    /// No float: the tiled layout decides.
+    None,
+    /// The content of float `id` (its program wants the mouse:
+    /// `wants_mouse`), at the content relative cell `col`, `row`.
+    Inside { id: usize, wants_mouse: bool, col: i16, row: i16 },
+    /// The border of float `id`.
+    Border { id: usize },
+}
+
+/// The front floating pane under screen cell `(col, row)`, as drawn: floats
+/// cover the tiled panes and later ones cover earlier ones, so the last hit
+/// wins (tmux `window_get_active_at` looks at floating panes first, by
+/// z-index).
+pub(crate) fn float_under(content_chunk: Rect, floats: &[FloatJson], col: u16, row: u16) -> FloatUnder {
+    if col < content_chunk.x || row < content_chunk.y {
+        return FloatUnder::None;
+    }
+    for fl in floats.iter().rev() {
+        let Some((x, y, w, h)) = crate::floating::screen_rect(fl.x, fl.y, fl.w, fl.h, content_chunk.width, content_chunk.height) else { continue };
+        let hit = crate::floating::hit((x, y, w, h), fl.border != "none", col - content_chunk.x, row - content_chunk.y);
+        match hit {
+            Some(crate::floating::FloatHit::Border) => return FloatUnder::Border { id: fl.id },
+            Some(crate::floating::FloatHit::Inside) => {
+                let inner = float_inner_rect(content_chunk, fl).unwrap_or_default();
+                return FloatUnder::Inside {
+                    id: fl.id,
+                    wants_mouse: fl.wants_mouse,
+                    col: col as i16 - inner.x as i16,
+                    row: row as i16 - inner.y as i16,
+                };
+            }
+            None => {}
+        }
+    }
+    FloatUnder::None
 }
 
 /// Where the terminal cursor goes when a floating pane holds the focus (#767).
@@ -1961,12 +2016,8 @@ pub(crate) fn render_float_overlays(
     let border_style = complete_pane_border_colors(border_style);
     let active_border_style = complete_pane_border_colors(active_border_style);
     for fl in floats {
-        if fl.w < 2 || fl.h < 2 { continue; }
-        let w = fl.w.min(content_chunk.width);
-        let h = fl.h.min(content_chunk.height);
-        let x = content_chunk.x + fl.x.min(content_chunk.width.saturating_sub(w));
-        let y = content_chunk.y + fl.y.min(content_chunk.height.saturating_sub(h));
-        let area = Rect { x, y, width: w, height: h };
+        let Some(area) = float_outer_rect(content_chunk, fl) else { continue };
+        let w = area.width;
         let border_type = match fl.border.as_str() {
             "double" => Some(BorderType::Double),
             "heavy" => Some(BorderType::Thick),
@@ -2919,10 +2970,40 @@ pub fn render_layout_json(
                     // shift on the way in, so the two directions are one pair
                     // of functions (tmux `window_copy_cursor_offset` and
                     // `window_copy_cursor_unoffset`).
+                    // A cursor past the content the pane shows, which emacs
+                    // keys reach one past a full row, sits on the last column
+                    // with a `$` there (tmux window_copy_write_line: "to
+                    // indicate the cursor is at the end of the line rather
+                    // than the cell before").
+                    let content_w = if gutter_w >= inner.width { 1 } else { inner.width - gutter_w };
+                    let past_end = *cc >= content_w;
                     let cc = (*cc).min(inner.width.saturating_sub(1).saturating_sub(gutter_w));
                     let cy = inner.y + cr;
                     let cx = inner.x + crate::copy_line_numbers::cursor_offset(
                         gutter_w as usize, cc as usize, inner.width as usize) as u16;
+                    if past_end && inner.width > 0 {
+                        let (mut fg, mut bg) = (Color::Reset, Color::Reset);
+                        apply_window_content_style(&mut fg, &mut bg, window_style, window_dim);
+                        let at = ratatui::layout::Position { x: inner.x + inner.width - 1, y: cy };
+                        let buf = f.buffer_mut();
+                        if buf.area.contains(at) {
+                            // A wide character in the two cells before covers
+                            // this one, and the frame diff skips a covered
+                            // cell, so the `$` would never be drawn. tmux's
+                            // write over the second cell clears the character
+                            // (screen_write_overwrite): blank it too.
+                            if at.x > inner.x {
+                                let before = ratatui::layout::Position { x: at.x - 1, y: cy };
+                                if vt100::str_width(buf[before].symbol()) >= 2 {
+                                    buf[before].set_symbol(" ");
+                                }
+                            }
+                            let cell = &mut buf[at];
+                            cell.reset();
+                            cell.set_symbol("$");
+                            cell.set_style(Style::default().fg(fg).bg(bg));
+                        }
+                    }
                     // While a selection is on screen the copy cursor sits on one
                     // of its endpoints.  Reversing that cell turns a selected
                     // cell into "text colour on the default background", which
@@ -3292,8 +3373,12 @@ fn establish_connection_with_timeout(
         let line = format!("client-environ {}\n", base64::engine::general_purpose::STANDARD.encode(&block));
         let _ = writer.write_all(line.as_bytes());
     }
-    let features = reported_terminal_features(
-        |name| std::env::var(name).ok(), crate::platform::is_classic_console_output,
+    // What this terminal is known to do, and on top of it what the client's
+    // own `-T features` says it does (tmux.c:476 at tag 3.8).
+    let features = crate::terminal_features::TerminalFeatures::from_bits(
+        reported_terminal_features(
+            |name| std::env::var(name).ok(), crate::platform::is_classic_console_output,
+        ).bits() | crate::terminal_features::client_flag_features().bits(),
     );
     let attach = format!("client-attach features={:#x}\n", features.bits());
     let attach_res = writer.write_all(attach.as_bytes());
@@ -3340,6 +3425,11 @@ fn establish_connection_with_timeout(
     // and get this client dropped. See client_frame_queue.rs.
     let (frame_tx, frame_rx) = crate::client_frame_queue::frame_queue();
     std::thread::spawn(move || {
+        // The body runs in its own closure so `frame_tx` is dropped when it
+        // returns, and only then is the main loop woken: it finds the channel
+        // disconnected on that pass instead of at its next deadline, which for
+        // an idle client can be up to a second away.
+        (move || {
         let mut reader = reader;
         let mut buf = String::with_capacity(64 * 1024);
         loop {
@@ -3390,6 +3480,8 @@ fn establish_connection_with_timeout(
                 crate::ssh_input::frame_wake::signal();
             }
         }
+        })();
+        crate::ssh_input::frame_wake::signal();
     });
 
     Ok((writer, frame_rx))
@@ -4442,6 +4534,11 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         /// input layer may hold an ambiguous Escape.
         #[serde(default = "default_escape_time")]
         escape_time: u64,
+        /// A pane of the current window asked for all motion tracking
+        /// (DECSET 1003).  Over SSH the client asks the outer terminal for
+        /// 1003 only then, as tmux does (issue #1139).
+        #[serde(default)]
+        mouse_all: bool,
         /// bold-is-bright option (issue #425): controls whether the console
         /// writer rewrites crossterm's 256-indexed basic colors to standard SGR.
         /// The writer lives in this client process, so the value is synced from
@@ -4626,6 +4723,11 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     // pane-relative, drag handed to copy mode yet). The whole gesture then
     // goes through the key tables instead of the client selection.
     let mut pane_gesture: Option<(usize, Rect, char, char, (i16, i16), bool)> = None;
+    // A left press on a floating pane, until the release: in its content
+    // (the float's id and the content's top-left on screen; the motion and
+    // release go to it as pane-mouse) or on its border (raw mouse-drag and
+    // mouse-up, which the server turns into a move or a resize).
+    let mut float_gesture: Option<FloatGesture> = None;
     // tmux's click timer for the status line, used only while a status line
     // multi click (SecondClick1Status, DoubleClick1StatusLeft, ...) is
     // bound: (presses so far, the window's end, the hit, whether it was on a
@@ -5266,6 +5368,52 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
             typing_active,
             since_dump,
         );
+        // The idle arm of input_poll_ms is a flat IDLE_POLL_MS, which woke an
+        // idle client 62 times a second for nothing: the wait below already
+        // ends on console input, on a pushed frame, on a Ctrl+Break and on the
+        // socket closing. When nothing else is in flight, wait instead until
+        // the earliest thing this loop does on a timer is due. Every active
+        // state (typing, an echo pending, paste, an overlay, a reconnect, a
+        // held C-v, a route whose wait does not wake on frames) keeps the
+        // short poll exactly as before.
+        let poll_ms = if poll_ms == IDLE_POLL_MS {
+            #[cfg(windows)]
+            let paste_busy = paste_pend_start.is_some() || ctrlv_press.pending();
+            #[cfg(not(windows))]
+            let paste_busy = false;
+            let overlay_open = command_input || renaming || tree_chooser || buffer_chooser || session_chooser
+                || keys_viewer || confirm_cmd.is_some() || srv_popup_active || srv_confirm_active
+                || srv_menu_active || srv_display_panes;
+            if !input.wakes_on_frames() || reconnect_pending.is_some() || paste_busy || overlay_open {
+                poll_ms
+            } else {
+                let now = Instant::now();
+                let left = |due: Instant| due.saturating_duration_since(now).as_millis() as u64;
+                let clock = if clock_active || clock_shown {
+                    let ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.subsec_millis() as u64)
+                        .unwrap_or(0);
+                    Some(1000 - ms)
+                } else { None };
+                idle_wait_ms(&[
+                    // The once a second dump-state floor (should_request_dump).
+                    Some(IDLE_FLOOR_MS.saturating_sub(since_dump)),
+                    // A clock on screen redraws when its second changes.
+                    clock,
+                    // The -r repeat window closing (issue #371).
+                    if prefix_armed && prefix_repeating {
+                        Some((repeat_time_ms as u128).saturating_sub(prefix_armed_at.elapsed().as_millis()) as u64)
+                    } else { None },
+                    // tmux's click timer on the status line.
+                    status_clicks.as_ref().map(|(_, end, _, _)| left(*end)),
+                    // Copy mode drag auto-scroll repeat.
+                    if client_copy_mode && copy_drag_pane.is_some() && copy_drag_last.is_some() {
+                        copy_drag_repeat_at.map(left)
+                    } else { None },
+                ])
+            }
+        } else { poll_ms };
 
         cmd_batch.clear();
 
@@ -5844,12 +5992,12 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 // PTY popup: forward all keys to server
                                 match key.code {
                                     KeyCode::Esc => {
-                                        // Forward Esc to the popup PTY, not to the overlay (#471).
-                                        // A PTY popup runs a real interactive app (nvim, fzf, a
-                                        // shell); Esc belongs to that app. tmux forwards it too and
-                                        // only closes the popup when its child process exits (e.g.
-                                        // `:q` in nvim), which close-on-exit already handles. The
-                                        // previous overlay-close swallowed Esc and killed the popup.
+                                        // Forward Esc to the server, not to the overlay (#471): the
+                                        // server decides as tmux does (popup::PopupClose). Under -E
+                                        // it goes to the app in the popup (nvim, fzf, a shell) while
+                                        // that runs; without -E, or once the app has exited, it
+                                        // closes the popup. The previous overlay-close swallowed Esc
+                                        // and killed a popup opened with -E.
                                         let encoded = crate::util::base64_encode("\x1b");
                                         cmd_batch.push(format!("popup-input {}\n", encoded));
                                     }
@@ -8115,9 +8263,53 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                         }
                                     }
                                 } else {
+                                    // A floating pane covers what is under it, so it is
+                                    // hit first (tmux window_get_active_at). Inside, the
+                                    // press makes it the active pane and goes to it
+                                    // (MouseDown1Pane, `select-pane -t=; send -M`); on its
+                                    // border, the server brings it to the front and moves
+                                    // or resizes it as the pointer drags (MouseDown1Border,
+                                    // MouseDrag1Border). Neither reaches the pane under it
+                                    // or starts a selection there.
+                                    let over_float = float_under(client_content_area, &srv_floats, me.column, me.row);
+                                    match over_float {
+                                        FloatUnder::Inside { id, col, row, .. } => {
+                                            let down_name = routed_name(&mouse_overrides, "MouseDown1Pane", me.modifiers);
+                                            match mouse_route(&mouse_overrides, &down_name, client_copy_mode) {
+                                                'B' => {
+                                                    cmd_batch.push(format!("select-pane -t %{}\n", id));
+                                                    cmd_batch.push(format!("pane-mouse {} 0 {} {} M\n", id, col, row));
+                                                }
+                                                'U' => cmd_batch.push(format!("mouse-key {} %{} {} {} 0\n", down_name, id, col, row)),
+                                                'F' => cmd_batch.push(format!("pane-mouse {} 0 {} {} M\n", id, col, row)),
+                                                _ => {}
+                                            }
+                                            let origin = ((me.column as i16 - col) as u16, (me.row as i16 - row) as u16);
+                                            float_gesture = Some(FloatGesture::Inside { id, origin });
+                                        }
+                                        FloatUnder::Border { .. } => {
+                                            cmd_batch.push(format!("mouse-down {} {}\n", me.column, me.row));
+                                            float_gesture = Some(FloatGesture::Border);
+                                        }
+                                        FloatUnder::None => float_gesture = None,
+                                    }
+                                    if over_float != FloatUnder::None {
+                                        pane_gesture = None;
+                                        border_drag = false;
+                                        border_drag_route = None;
+                                        deferred_left_click = None;
+                                        copy_mode_drag_pending = None;
+                                        rsel_start = None;
+                                        rsel_end = None;
+                                        rsel_pane_rect = None;
+                                        rsel_pane_id = None;
+                                        rsel_block = false;
+                                        rsel_dragged = false;
+                                        selection_changed = true;
+                                    }
                                     // Border detection
                                     let mut on_border = false;
-                                    if !client_zoomed {
+                                    if !client_zoomed && over_float == FloatUnder::None {
                                         let tol = 0u16;
                                         for (bpath, bkind, bidx, bpos, btotal, bsizes, barea) in &client_borders {
                                             let hit = if bkind == "Horizontal" {
@@ -8154,7 +8346,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                         }
                                     }
 
-                                    if !on_border {
+                                    if !on_border && over_float == FloatUnder::None {
                                         let clicked_pane = client_pane_rects.iter().find(|(_, rect)| {
                                             rect.contains(ratatui::layout::Position { x: me.column, y: me.row })
                                         });
@@ -8368,7 +8560,31 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 // otherwise the table decides.
                                 let name3 = routed_name(&mouse_overrides, "MouseDown3Pane", me.modifiers);
                                 let route3 = mouse_route(&mouse_overrides, &name3, client_copy_mode);
-                                if route3 != 'B' {
+                                // On a floating pane the click is the float's, never
+                                // the tiled pane's under it. A program there that
+                                // asked for the mouse gets it; otherwise the float
+                                // takes the focus and the built-in copy or paste
+                                // below acts on it. Nothing on its border.
+                                let over_float = float_under(client_content_area, &srv_floats, me.column, me.row);
+                                let float_took = match over_float {
+                                    FloatUnder::Inside { id, wants_mouse, col, row } => match route3 {
+                                        'U' => { cmd_batch.push(format!("mouse-key {} %{} {} {} 2\n", name3, id, col, row)); true }
+                                        'F' => { cmd_batch.push(format!("pane-mouse {} 2 {} {} M\n", id, col, row)); true }
+                                        'B' => {
+                                            cmd_batch.push(format!("select-pane -t %{}\n", id));
+                                            if wants_mouse {
+                                                cmd_batch.push(format!("pane-mouse {} 2 {} {} M\n", id, col, row));
+                                            }
+                                            wants_mouse
+                                        }
+                                        _ => true,
+                                    },
+                                    FloatUnder::Border { .. } => true,
+                                    FloatUnder::None => false,
+                                };
+                                let tui_active = tui_active && over_float == FloatUnder::None;
+                                if float_took {
+                                } else if route3 != 'B' {
                                     if let Some(&(pane_id, pane_rect)) = client_pane_rects.iter().find(|(_, r)| {
                                         r.contains(ratatui::layout::Position { x: me.column, y: me.row })
                                     }) {
@@ -8436,7 +8652,12 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 }
                             }
                             MouseEventKind::Down(MouseButton::Middle) => {
-                                if let Some(&(pane_id, pane_rect)) = client_pane_rects.iter().find(|(_, r)| {
+                                // A floating pane's own click (nothing on its border).
+                                let over_float = float_under(client_content_area, &srv_floats, me.column, me.row);
+                                if let FloatUnder::Inside { id, col, row, .. } = over_float {
+                                    cmd_batch.push(format!("pane-mouse {} 1 {} {} M\n", id, col, row));
+                                } else if over_float != FloatUnder::None {
+                                } else if let Some(&(pane_id, pane_rect)) = client_pane_rects.iter().find(|(_, r)| {
                                     r.contains(ratatui::layout::Position { x: me.column, y: me.row })
                                 }) {
                                     let rel_col = me.column as i16 - pane_rect.x as i16;
@@ -8448,7 +8669,23 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 }
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
-                                if let Some((pane_id, pane_rect, _down, drag_route, anchor, in_copy_drag)) = pane_gesture.as_mut() {
+                                if let Some(gesture) = float_gesture {
+                                    // A drag that began on a floating pane stays with it,
+                                    // as tmux keeps the drag on the pane it started on.
+                                    // In its content it goes to its program (no copy
+                                    // mode selection there); on its border the server
+                                    // moves or resizes it.
+                                    match gesture {
+                                        FloatGesture::Inside { id, origin } => {
+                                            let col = me.column as i16 - origin.0 as i16;
+                                            let row = me.row as i16 - origin.1 as i16;
+                                            cmd_batch.push(format!("pane-mouse {} 32 {} {} M\n", id, col, row));
+                                        }
+                                        FloatGesture::Border => {
+                                            cmd_batch.push(format!("mouse-drag {} {}\n", me.column, me.row));
+                                        }
+                                    }
+                                } else if let Some((pane_id, pane_rect, _down, drag_route, anchor, in_copy_drag)) = pane_gesture.as_mut() {
                                     let inner = pane_content_inner(*pane_rect, &client_border_status, &client_border_format);
                                     let rel_col = me.column as i16 - pane_rect.x as i16;
                                     let rel_row = me.row as i16 - inner.y as i16;
@@ -8615,7 +8852,20 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                             }
                             MouseEventKind::Drag(MouseButton::Right) => {}
                             MouseEventKind::Up(MouseButton::Left) => {
-                                if let Some((pane_id, pane_rect, down_route, drag_route, _, in_copy_drag)) = pane_gesture.take() {
+                                if let Some(gesture) = float_gesture.take() {
+                                    // The release always ends the gesture, the border
+                                    // drag on the server included.
+                                    match gesture {
+                                        FloatGesture::Inside { id, origin } => {
+                                            let col = me.column as i16 - origin.0 as i16;
+                                            let row = me.row as i16 - origin.1 as i16;
+                                            cmd_batch.push(format!("pane-mouse {} 0 {} {} m\n", id, col, row));
+                                        }
+                                        FloatGesture::Border => {
+                                            cmd_batch.push(format!("mouse-up {} {}\n", me.column, me.row));
+                                        }
+                                    }
+                                } else if let Some((pane_id, pane_rect, down_route, drag_route, _, in_copy_drag)) = pane_gesture.take() {
                                     let inner = pane_content_inner(pane_rect, &client_border_status, &client_border_format);
                                     let rel_col = me.column as i16 - pane_rect.x as i16;
                                     let rel_row = me.row as i16 - inner.y as i16;
@@ -8808,7 +9058,11 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 // program (tmux forward_key); so does the release
                                 // (MouseUp3Pane, unbound by default in tmux too).
                                 if mouse_route(&mouse_overrides, &routed_name(&mouse_overrides, "MouseDown3Pane", me.modifiers), client_copy_mode) == 'F' {
-                                    if let Some(&(pane_id, pane_rect)) = client_pane_rects.iter().find(|(_, r)| {
+                                    let over_float = float_under(client_content_area, &srv_floats, me.column, me.row);
+                                    if let FloatUnder::Inside { id, col, row, .. } = over_float {
+                                        cmd_batch.push(format!("pane-mouse {} 2 {} {} m\n", id, col, row));
+                                    } else if over_float != FloatUnder::None {
+                                    } else if let Some(&(pane_id, pane_rect)) = client_pane_rects.iter().find(|(_, r)| {
                                         r.contains(ratatui::layout::Position { x: me.column, y: me.row })
                                     }) {
                                         let rel_col = me.column as i16 - pane_rect.x as i16;
@@ -8847,7 +9101,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 }
                                 // Detect border hover for visual preview
                                 let mut new_hover: Option<(u16, String, Rect)> = None;
-                                if !client_zoomed {
+                                if !client_zoomed && float_under(client_content_area, &srv_floats, me.column, me.row) == FloatUnder::None {
                                     let tol = 0u16;
                                     for (_, bkind, _, bpos, _, _, barea) in &client_borders {
                                         let hit = if bkind == "Horizontal" {
@@ -8867,8 +9121,13 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                     hovered_border = new_hover;
                                     selection_changed = true; // trigger redraw
                                 }
-                                // Forward hover to PTY
-                                if let Some(&(pane_id, pane_rect)) = client_pane_rects.iter().find(|(_, r)| {
+                                // Forward hover to PTY: the floating pane over the
+                                // tiled one takes it (nothing on its border).
+                                let over_float = float_under(client_content_area, &srv_floats, me.column, me.row);
+                                if let FloatUnder::Inside { id, col, row, .. } = over_float {
+                                    cmd_batch.push(format!("pane-mouse {} 35 {} {} M\n", id, col, row));
+                                } else if over_float != FloatUnder::None {
+                                } else if let Some(&(pane_id, pane_rect)) = client_pane_rects.iter().find(|(_, r)| {
                                     r.contains(ratatui::layout::Position { x: me.column, y: me.row })
                                 }) {
                                     let rel_col = me.column as i16 - pane_rect.x as i16;
@@ -8884,7 +9143,15 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 rsel_end = None;
                                 rsel_dragged = false;
                                 selection_changed = true;
-                                if let Some(&(pane_id, pane_rect)) = client_pane_rects.iter().find(|(_, r)| {
+                                // Over a floating pane the notch is its own (the
+                                // server hands it to the program); on its border
+                                // nothing, and never the tiled pane under it.
+                                let over_float = float_under(client_content_area, &srv_floats, me.column, me.row);
+                                if let FloatUnder::Inside { id, col, row, .. } = over_float {
+                                    cmd_batch.push(format!("pane-scroll {} up {} {} {}\n", id, col, row,
+                                        crate::mouse_keys::sgr_mod_bits(me.modifiers)));
+                                } else if over_float != FloatUnder::None {
+                                } else if let Some(&(pane_id, pane_rect)) = client_pane_rects.iter().find(|(_, r)| {
                                     r.contains(ratatui::layout::Position { x: me.column, y: me.row })
                                 }) {
                                     let rel_col = me.column as i16 - pane_rect.x as i16;
@@ -8926,7 +9193,13 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 rsel_end = None;
                                 rsel_dragged = false;
                                 selection_changed = true;
-                                if let Some(&(pane_id, pane_rect)) = client_pane_rects.iter().find(|(_, r)| {
+                                // As ScrollUp: a floating pane's own notch.
+                                let over_float = float_under(client_content_area, &srv_floats, me.column, me.row);
+                                if let FloatUnder::Inside { id, col, row, .. } = over_float {
+                                    cmd_batch.push(format!("pane-scroll {} down {} {} {}\n", id, col, row,
+                                        crate::mouse_keys::sgr_mod_bits(me.modifiers)));
+                                } else if over_float != FloatUnder::None {
+                                } else if let Some(&(pane_id, pane_rect)) = client_pane_rects.iter().find(|(_, r)| {
                                     r.contains(ratatui::layout::Position { x: me.column, y: me.row })
                                 }) {
                                     let rel_col = me.column as i16 - pane_rect.x as i16;
@@ -8962,7 +9235,17 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                             // MouseDown7Pane, resolved by the server. Never a
                             // scroll; outside a pane there is nothing to do.
                             MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
-                                if let Some(&(pane_id, pane_rect)) = client_pane_rects.iter().find(|(_, r)| {
+                                // Over a floating pane the notch is its own, as the
+                                // vertical wheel is (the server hands it to the
+                                // program); on its border nothing, and never the
+                                // tiled pane under it.
+                                let over_float = float_under(client_content_area, &srv_floats, me.column, me.row);
+                                if let FloatUnder::Inside { id, col, row, .. } = over_float {
+                                    let dir = if me.kind == MouseEventKind::ScrollRight { "right" } else { "left" };
+                                    cmd_batch.push(format!("pane-hwheel {} {} {} {} {}\n", id, dir, col, row,
+                                        crate::mouse_keys::sgr_mod_bits(me.modifiers)));
+                                } else if over_float != FloatUnder::None {
+                                } else if let Some(&(pane_id, pane_rect)) = client_pane_rects.iter().find(|(_, r)| {
                                     r.contains(ratatui::layout::Position { x: me.column, y: me.row })
                                 }) {
                                     let rel_col = me.column as i16 - pane_rect.x as i16;
@@ -9319,8 +9602,9 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
             // "Server auto-pushes frames when state changes" note below).
             let only_bare_motion = cmd_batch.iter().all(|c| is_bare_motion_cmd(c));
             if !only_bare_motion {
-                last_key_send_time = Some(Instant::now());
-                key_send_instant = Some(Instant::now());
+                let sent = Some(Instant::now());
+                last_key_send_time = sent;
+                key_send_instant = sent;
                 // Force immediate dump-state so we start the echo-detection
                 // polling chain right away (eliminates 0-10ms initial wait).
                 force_dump = true;
@@ -9669,6 +9953,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         // Sync repeat-time from server
         repeat_time_ms = state.repeat_time;
         crate::ssh_input::set_escape_time(state.escape_time);
+        crate::ssh_input::set_outer_mouse_all(state.mouse_all);
         // Sync bold-is-bright (issue #425) into the console writer's atomic.
         // The writer lives in this client process, so the server-side option
         // value must be pushed here for the rewrite toggle to take effect.
@@ -12805,14 +13090,40 @@ pub(crate) fn input_poll_ms(
         10u64.saturating_sub(since_dump)
     } else {
         // The server pushes frames proactively, so 16ms (~60fps) still renders
-        // a pushed frame within one vsync, at negligible CPU.
-        16
+        // a pushed frame within one vsync. Where the wait wakes on frames the
+        // loop replaces this with idle_wait_ms.
+        IDLE_POLL_MS
     }
+}
+
+/// The idle arm of [`input_poll_ms`].
+pub(crate) const IDLE_POLL_MS: u64 = 16;
+
+/// How long an idle client waits for console input or a pushed frame: until
+/// the earliest of its timer deadlines (ms from now, `None` for one that is not
+/// armed), never shorter than [`IDLE_POLL_MS`], so it can never wake more often
+/// than the old flat poll, and never longer than [`IDLE_FLOOR_MS`].
+///
+/// Measured in a Windows 11 VM, idle attached client, three interleaved 30 s
+/// pairs: 2.97 / 3.23 / 2.45 percent of a core on the flat 16 ms poll against
+/// 0.16 / 0.10 / 0.42 with the wait raised to 250 ms.
+pub(crate) fn idle_wait_ms(deadlines: &[Option<u64>]) -> u64 {
+    deadlines
+        .iter()
+        .flatten()
+        .copied()
+        .min()
+        .unwrap_or(IDLE_FLOOR_MS)
+        .clamp(IDLE_POLL_MS, IDLE_FLOOR_MS)
 }
 
 #[cfg(test)]
 #[path = "../tests-rs/test_keystroke_echo_window.rs"]
 mod test_keystroke_echo_window;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_idle_wait_deadline.rs"]
+mod test_idle_wait_deadline;
 
 #[cfg(test)]
 #[path = "../tests-rs/test_pr1046_clock_overlay_clears_pane.rs"]

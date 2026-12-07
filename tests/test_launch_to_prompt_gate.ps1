@@ -188,8 +188,10 @@ function Measure-Bare([int]$i) {
     $out = Join-Path $work "bare_$i.txt"
     if (Test-Path $out) { Remove-Item -LiteralPath $out -Force }
     $t0 = [System.Diagnostics.Stopwatch]::GetTimestamp()
-    $p = Start-Process -FilePath $pwshCmd.Source `
-         -ArgumentList @('-NoLogo','-NoProfile','-NoExit','-File',$marker,$out) -PassThru
+    # Both cells go through Start-PerfConsoleProcess (an explicit conhost
+    # window), so the comparison stays like for like on any default terminal.
+    $p = Start-PerfConsoleProcess -FilePath $pwshCmd.Source `
+         -ArgumentList @('-NoLogo','-NoProfile','-NoExit','-File',$marker,$out)
     $m = Wait-Marker $out
     $ms = $null
     if ($m) { $ms = [math]::Round((($m[0] - $t0) / $freq) * 1000, 1); Stop-OnePid $m[1] }
@@ -204,7 +206,7 @@ function Measure-Psmux([int]$i, [switch]$Sample) {
     $argv = @('-L',$ns,'new-session','-s',$sess,
               'pwsh','-NoLogo','-NoProfile','-NoExit','-File',$marker,$out)
     $t0 = [System.Diagnostics.Stopwatch]::GetTimestamp()
-    $p = Start-Process -FilePath $Binary -ArgumentList $argv -PassThru
+    $p = Start-PerfConsoleProcess -FilePath $Binary -ArgumentList $argv
     $m = Wait-Marker $out
     $ms = $null
     if ($m) { $ms = [math]::Round((($m[0] - $t0) / $freq) * 1000, 1) }
@@ -256,6 +258,7 @@ function Measure-Psmux([int]$i, [switch]$Sample) {
     }
     # Namespace-scoped teardown: never a kill by image name (other psmux
     # servers, including the user's own sessions, must not be touched).
+    Add-PerfPsmuxUsage -Binary $Binary -NsPattern ([regex]::Escape($ns))
     & $Binary -L $ns kill-server 2>$null | Out-Null
     Start-Sleep -Milliseconds 150
     if ($m) { Stop-OnePid $m[1] }
@@ -270,6 +273,7 @@ function Median($a) {
     return [math]::Round(($v[$v.Count / 2 - 1] + $v[$v.Count / 2]) / 2, 1)
 }
 
+Add-PerfPsmuxUsage -Binary $Binary -NsPattern ([regex]::Escape($ns))
 & $Binary -L $ns kill-server 2>$null | Out-Null
 
 $script:ResourceBlock = $null
@@ -287,6 +291,7 @@ for ($i = 1; $i -le $N; $i++) {
     $bare += $b; $mux += $m
     Write-Host ("       iter {0}: bare {1} ms | psmux {2} ms" -f $i, $b, $m)
 }
+Add-PerfPsmuxUsage -Binary $Binary -NsPattern ([regex]::Escape($ns))
 & $Binary -L $ns kill-server 2>$null | Out-Null
 
 Add-PerfLoadSample "end" | Out-Null

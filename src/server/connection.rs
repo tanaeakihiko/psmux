@@ -48,7 +48,9 @@ fn namespace_has_other_live_session() -> bool {
 /// Run `psmux [-L <this server's namespace>] new-session <args>` and return
 /// what it printed, with a failure turned into an `ERROR:` line (#734 follow
 /// up). The routing variables this server carries are removed so the child
-/// decides everything from the namespace alone. `config_session` marks the
+/// decides everything from the namespace alone: `TMUX` too, which a client
+/// with no -L or -S reads as its socket, and which this server's own
+/// environment may have inherited from a pane of another server. `config_session` marks the
 /// session as one a config file made (config::CONFIG_SESSION_ENV).
 fn run_cli_new_session(args: &[&str], config_session: bool) -> String {
     let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("psmux"));
@@ -57,7 +59,7 @@ fn run_cli_new_session(args: &[&str], config_session: bool) -> String {
         cmd.arg("-L").arg(ns);
     }
     cmd.arg("new-session").args(args);
-    for var in ["PSMUX_TARGET_SESSION", "PSMUX_TARGET_FULL", crate::session::ROUTE_WARM_ENV] {
+    for var in ["PSMUX_TARGET_SESSION", "PSMUX_TARGET_FULL", crate::session::ROUTE_WARM_ENV, "TMUX"] {
         cmd.env_remove(var);
     }
     if config_session {
@@ -250,6 +252,75 @@ fn refuse_auth(write_stream: &mut ReplyStream, r: &mut io::BufReader<TcpStream>,
     }
 }
 
+/// One-shot connections still on their way to a graceful close.
+///
+/// A command whose own hook ends the server (`set-hook after-split-window
+/// kill-session`) gets its reply from the server loop, which then runs the
+/// hook and exits. The connection thread was still between that reply and its
+/// shutdown/drain/close, so process exit tore the socket down and the client
+/// read a reset after the OK ack: `split-window` printed "no reply from server
+/// (the connection was reset after it answered)" and exited 1, 7 of 15 times.
+/// tmux finishes the command for its client before the session goes, and the
+/// client exits 0. So every server exit first lets these connections finish,
+/// for a bounded time (see [`wait_one_shot_replies`]).
+static ONE_SHOT_OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The first command line of each counted connection, for the server log when
+/// an exit gives up waiting on one.
+static ONE_SHOT_LINES: std::sync::Mutex<Vec<(std::thread::ThreadId, String)>> = std::sync::Mutex::new(Vec::new());
+
+thread_local! {
+    static ONE_SHOT_COUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Counts this thread's one-shot connection until it is dropped.
+struct OneShotGuard;
+
+impl OneShotGuard {
+    fn new(first_line: &str) -> Self {
+        if let Ok(mut v) = ONE_SHOT_LINES.lock() { v.push((std::thread::current().id(), first_line.trim().chars().take(80).collect())); }
+        ONE_SHOT_COUNTED.with(|c| c.set(true));
+        ONE_SHOT_OPEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        OneShotGuard
+    }
+}
+
+impl Drop for OneShotGuard {
+    fn drop(&mut self) {
+        release_one_shot();
+    }
+}
+
+/// Stop counting this thread's connection: for a handler that holds its
+/// connection open on purpose until the server exits (kill-server), which an
+/// exit must not wait for.
+fn release_one_shot() {
+    ONE_SHOT_COUNTED.with(|c| {
+        if c.replace(false) {
+            let me = std::thread::current().id();
+            if let Ok(mut v) = ONE_SHOT_LINES.lock() { v.retain(|(t, _)| *t != me); }
+            ONE_SHOT_OPEN.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+}
+
+/// Before the server exits: wait until every counted one-shot connection has
+/// closed, or `budget` has passed. Returns at once when none is open.
+pub(crate) fn wait_one_shot_replies(budget: Duration) {
+    let deadline = std::time::Instant::now() + budget;
+    while ONE_SHOT_OPEN.load(std::sync::atomic::Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let left = ONE_SHOT_OPEN.load(std::sync::atomic::Ordering::SeqCst);
+    if left > 0 && crate::debug_log::server_log_enabled() {
+        let lines = ONE_SHOT_LINES.lock().map(|v| v.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>().join(" | ")).unwrap_or_default();
+        crate::debug_log::server_log("exit", &format!("gave up waiting on {left} one-shot connection(s): {lines}"));
+    }
+}
+
+/// How long a server exit waits for one-shot replies to close.
+pub(crate) const ONE_SHOT_EXIT_BUDGET: Duration = Duration::from_millis(300);
+
 /// A command's failure reply on a one-shot connection: `ERROR: <message>`, or
 /// `ERROR <message>` as the switch-client handlers answer.
 pub(crate) fn is_error_reply(text: &str) -> bool {
@@ -301,6 +372,86 @@ fn write_split_reply(write_stream: &mut ReplyStream, reply: &str, persistent: bo
 /// that list ends. Never a command: a line is read from the client or the
 /// CLI, and none of them can hold a NUL.
 pub(crate) const LIST_END: &str = "\0list-end";
+
+/// The control route's if-shell (dispatch_control_command) answers with this
+/// before a shell condition runs: the if-shell's own block ends now, and the
+/// branch follows on the same channel once the shell exits (#1088).
+const IF_SHELL_BLOCK_DONE: &str = "\u{0001}IFSHELL-DONE\u{0001}";
+
+/// The control route's if-shell answers its chosen branch as this prefix, a
+/// `b` (if-shell -b) or `w`, and the branch text. The control loop ends the
+/// if-shell's block empty and queues the branch's commands, each answering
+/// its own block as in tmux (cmd-if-shell.c:99-100 and :169-170, #1088).
+const IF_SHELL_BRANCH: &str = "\u{0001}IFSHELL-BRANCH\u{0001}";
+
+/// Whether if-shell's flags (before its first operand) include `-b`.
+fn if_shell_background(args: &[&str]) -> bool {
+    for a in args {
+        if *a == "--" {
+            return false;
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            if a[1..].contains('b') {
+                return true;
+            }
+            continue;
+        }
+        break;
+    }
+    false
+}
+
+/// A command queued on the control route: the rest of a line read from the
+/// client, the further commands of an alias, or the commands of an if-shell
+/// branch (#1088).
+struct ControlQueued {
+    line: String,
+    /// The command list it belongs to: a failure drops the rest of its own
+    /// list only (cmd-queue.c cmdq_remove_group). Each line read is one list
+    /// and each if-shell branch another.
+    group: u64,
+    /// Echoed under `-C`: only text the client sent, never a branch.
+    echo: bool,
+    /// The guard flags: 1 for a command the client sent and for a branch it
+    /// waits for, 0 for an `if-shell -b` branch, which tmux appends with a
+    /// fresh state (cmd-if-shell.c:166, cmdq_get_command(cmdlist, NULL)).
+    flags: u8,
+}
+
+/// The queue entries for an if-shell branch, one per command in it.
+fn control_branch_items(text: &str, group: u64, flags: u8) -> Vec<ControlQueued> {
+    crate::config::split_chained_commands_pub(text)
+        .into_iter()
+        .map(|line| ControlQueued { line, group, echo: false, flags })
+        .collect()
+}
+
+/// Queue the branch an if-shell answered (an [`IF_SHELL_BRANCH`] reply) as a
+/// command list of its own. A branch the if-shell waited for runs next, ahead
+/// of the rest of the line, with the if-shell's flags (cmd-if-shell.c:100 and
+/// :169, cmdq_insert_after with the item's state). An `if-shell -b` branch is
+/// appended after everything queued, with flags 0 (cmd-if-shell.c:165-166,
+/// cmdq_append with no state).
+fn queue_if_shell_branch(
+    pending: &mut std::collections::VecDeque<ControlQueued>,
+    next_group: &mut u64,
+    reply: Option<String>,
+    flags: u8,
+) {
+    let Some(rest) = reply.as_deref().and_then(|r| r.strip_prefix(IF_SHELL_BRANCH)) else { return };
+    let (background, text) = match rest.strip_prefix('b') {
+        Some(text) => (true, text),
+        None => (false, rest.strip_prefix('w').unwrap_or(rest)),
+    };
+    *next_group += 1;
+    if background {
+        pending.extend(control_branch_items(text, *next_group, 0));
+    } else {
+        for item in control_branch_items(text, *next_group, flags).into_iter().rev() {
+            pending.push_front(item);
+        }
+    }
+}
 
 /// Drops what is left of the failing command's list (#954), as tmux's
 /// cmdq_remove_group removes the items after a failed one that share its
@@ -854,28 +1005,37 @@ use super::helpers::TMUX_COMMANDS;
 /// separator on the same line; iTerm2's `sendCommandList` joins many commands
 /// with "; " into one wire line and expects one %begin/%end pair per command.
 fn split_top_level_semicolons(s: &str) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    // A `;` inside a brace block belongs to the block: `if -F 1 { a ; b }`
+    // is one command whose branch holds two (cmd-parse.y argument_statements).
+    // Unbalanced braces are read as before, with no blocks.
+    let depths = crate::config::block_depth_map(&chars);
+    let at_top = |i: usize| depths.as_ref().map_or(true, |d| d[i] == 0);
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
     let mut in_double = false;
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
         if c == '\\' && !in_single {
             // Escape: copy the backslash and the next char (if any) verbatim.
             cur.push(c);
-            if let Some(nc) = chars.next() { cur.push(nc); }
+            if let Some(&nc) = chars.get(i + 1) { cur.push(nc); }
+            i += 2;
             continue;
         }
         match c {
             '\'' if !in_double => { in_single = !in_single; cur.push(c); }
             '"'  if !in_single => { in_double = !in_double; cur.push(c); }
-            ';'  if !in_single && !in_double => {
+            ';'  if !in_single && !in_double && at_top(i) => {
                 let trimmed = cur.trim().to_string();
                 if !trimmed.is_empty() { out.push(trimmed); }
                 cur.clear();
             }
             _ => cur.push(c),
         }
+        i += 1;
     }
     let trimmed = cur.trim().to_string();
     if !trimmed.is_empty() { out.push(trimmed); }
@@ -2183,6 +2343,42 @@ pub(crate) fn readonly_control_client_may_run(cmd: &str, args: &[&str]) -> bool 
 /// `tests-rs/test_client_size_after_reconnect.rs`). `WSAEINTR` (10004, which
 /// Rust also leaves as `Uncategorized`) and `WSAETIMEDOUT` (10060) belong in the
 /// same bucket: the read did not fail, it just did not complete.
+/// How long the connection reader waits for a client's next line.
+///
+/// A one shot connection reads with the short batching timeout: a CLI that
+/// sent its command is answered and closed as soon as no next line arrives.
+/// A persistent connection (an attached client) also needs the short timeout
+/// while a foreground run-shell holds the rest of a command list, because the
+/// timeout is what brings the reader back to release it (PR #740). Otherwise a
+/// persistent reader has nothing to do until the client writes, and a 10 ms
+/// timeout only woke it 100 times a second for each attached client, which was
+/// a third of an idle attached server's CPU (r23-bench: 2.2 to 2.5 percent of
+/// a core with one client, 0.2 percent detached).
+pub(crate) const READER_BATCH_TIMEOUT: Duration = Duration::from_millis(10);
+pub(crate) const READER_PERSISTENT_IDLE_TIMEOUT: Duration = Duration::from_millis(5000);
+
+pub(crate) fn reader_read_timeout(persistent: bool, deferred_pending: bool) -> Duration {
+    if persistent && !deferred_pending {
+        READER_PERSISTENT_IDLE_TIMEOUT
+    } else {
+        READER_BATCH_TIMEOUT
+    }
+}
+
+/// The persistent client writer's wait: blocks until something is owed to the
+/// client (a pushed frame, a queued directive, or a command reply) and returns
+/// `None` once every sender is gone. Every producer signals the channel: a
+/// frame push pokes on the slot's empty to full edge
+/// (`types::push_frame`), a directive pokes after queueing
+/// (`types::poke_writer`), and a reply arrives on it. It used to be a 5 ms
+/// `recv_timeout`, which with the 1 ms timer period an attached server holds
+/// woke each client's writer 200 times a second to find nothing.
+pub(crate) fn next_writer_wake(
+    rx: &mpsc::Receiver<crate::types::WriterWake>,
+) -> Option<crate::types::WriterWake> {
+    rx.recv().ok()
+}
+
 fn is_read_retry(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -2368,6 +2564,8 @@ if r.read_line(&mut line).is_err() {
     return;
 }
 
+// A one-shot connection is counted until it closes (see ONE_SHOT_OPEN).
+let _one_shot = if line.trim() == "PERSISTENT" { None } else { Some(OneShotGuard::new(&line)) };
 // Check if client requests persistent connection mode
 if line.trim() == "PERSISTENT" {
     persistent = true;
@@ -2459,21 +2657,21 @@ if line.trim() == "PERSISTENT" {
             while let Ok(directive) = directive_rx.try_recv() {
                 if write!(ws_bg, "{}\n", directive).is_err() { return; }
                 if ws_bg.flush().is_err() { return; }
+                // The client exits on DETACH, so the connection is done: the
+                // guard shuts it down and reaps the client now, rather than
+                // the detaching side waiting a fixed time for this flush.
+                if crate::types::is_final_directive(&directive) { return; }
             }
-            // 1. Drain pending command responses.
+            // 1. Wait for work, then drain pending command responses.
             //
-            // This wait runs before the frame slot is checked below, so in
-            // principle it delays a pushed frame by up to its duration. It was
-            // A/B'd at 1ms against 5ms with n=60 on a quiet machine and moved
-            // the keystroke median by 0.11ms (18.44 -> 18.33) — nothing, because
-            // while a client is typing the echo frame reaches it as a
-            // dump-state RESPONSE through the arm above rather than through the
-            // slot. 5ms stays: 1ms would cost five times the wakeups per
-            // attached client to buy noise.
-            match resp_rx.recv_timeout(Duration::from_millis(5)) {
-                // A pushed frame woke us; fall through to the slot check.
-                Ok(crate::types::WriterWake::Frame) => {}
-                Ok(crate::types::WriterWake::Resp(rrx)) => {
+            // Blocks until a frame, a directive or a reply is owed (see
+            // next_writer_wake). This was a 5 ms recv_timeout poll, which woke
+            // every attached client's writer 200 times a second for nothing.
+            match next_writer_wake(&resp_rx) {
+                // A pushed frame or a queued directive woke us; fall through
+                // to the slot check, and the directive drain on the next turn.
+                Some(crate::types::WriterWake::Frame) => {}
+                Some(crate::types::WriterWake::Resp(rrx)) => {
                     // Use a timeout matching the TCP write timeout (5 s) so the
                     // writer thread cannot block indefinitely if the command
                     // handler is slow or panics without sending a response.
@@ -2501,8 +2699,7 @@ if line.trim() == "PERSISTENT" {
                         }
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                None => return,
             }
             // 2. Take the latest pushed frame from the slot.
             let frame = frame_slot.lock().ok().and_then(|mut slot| slot.take());
@@ -2702,11 +2899,13 @@ if control_echo || control_quiet || control_noecho {
     // line on top-level `;` (real tmux does this in its command parser). iTerm2's
     // sendCommandList joins many commands with "; " into one wire line and
     // expects one %begin/%end pair per sub-command.
-    let mut pending: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut pending: std::collections::VecDeque<ControlQueued> = std::collections::VecDeque::new();
+    // The command list of each line read and of each if-shell branch.
+    let mut next_group: u64 = 0;
 
     loop {
-        let trimmed_owned: String = if let Some(s) = pending.pop_front() {
-            s
+        let (trimmed_owned, cur_group, cur_echo, cur_flags) = if let Some(q) = pending.pop_front() {
+            (q.line, q.group, q.echo, q.flags)
         } else {
             line.clear();
             match r.read_line(&mut line) {
@@ -2768,11 +2967,16 @@ if control_echo || control_quiet || control_noecho {
             // %error, so they are not merged into one write.
             let parts = if ctrl_readonly.get() { parts } else { coalesce_send_commands(parts) };
             if parts.is_empty() { continue; }
+            next_group += 1;
             let mut iter = parts.into_iter();
             let first = iter.next().unwrap();
-            for rest in iter { pending.push_back(rest); }
-            first
+            for rest in iter {
+                pending.push_back(ControlQueued { line: rest, group: next_group, echo: true, flags: 1 });
+            }
+            (first, next_group, true, 1u8)
         };
+        // Branch commands are not echoed: only text the client sent is.
+        let control_echo = control_echo && cur_echo;
         let trimmed: &str = trimmed_owned.trim();
         if trimmed.is_empty() { continue; }
 
@@ -2787,9 +2991,9 @@ if control_echo || control_quiet || control_noecho {
                 out.push_str(original);
                 out.push('\n');
             }
-            out.push_str(&control::format_begin(ts, cmd_counter));
+            out.push_str(&control::format_begin_flags(ts, cmd_counter, cur_flags));
             out.push('\n');
-            out.push_str(&control::format_end(ts, cmd_counter));
+            out.push_str(&control::format_end_flags(ts, cmd_counter, cur_flags));
             out.push('\n');
             let mut ws = write_lock.lock().unwrap();
             let _ = ws.write_all(out.as_bytes());
@@ -2816,7 +3020,12 @@ if control_echo || control_quiet || control_noecho {
                 let first = commands.next().unwrap_or_default();
                 let rest: Vec<Vec<String>> = commands.collect();
                 for words in rest.iter().rev() {
-                    pending.push_front(crate::command_alias::queued_line(words));
+                    pending.push_front(ControlQueued {
+                        line: crate::command_alias::queued_line(words),
+                        group: cur_group,
+                        echo: cur_echo,
+                        flags: cur_flags,
+                    });
                 }
                 parsed = crate::cli::normalize_command_words(first, true);
             }
@@ -2829,9 +3038,9 @@ if control_echo || control_quiet || control_noecho {
                 out.push_str(trimmed);
                 out.push('\n');
             }
-            out.push_str(&control::format_begin(ts, cmd_counter));
+            out.push_str(&control::format_begin_flags(ts, cmd_counter, cur_flags));
             out.push('\n');
-            out.push_str(&control::format_end(ts, cmd_counter));
+            out.push_str(&control::format_end_flags(ts, cmd_counter, cur_flags));
             out.push('\n');
             let mut ws = write_lock.lock().unwrap();
             let _ = ws.write_all(out.as_bytes());
@@ -2858,10 +3067,10 @@ if control_echo || control_quiet || control_noecho {
                 out.push_str(trimmed);
                 out.push('\n');
             }
-            out.push_str(&control::format_begin(ts, cmd_counter));
+            out.push_str(&control::format_begin_flags(ts, cmd_counter, cur_flags));
             out.push('\n');
             out.push_str("client is read-only\n");
-            out.push_str(&control::format_error(ts, cmd_counter));
+            out.push_str(&control::format_error_flags(ts, cmd_counter, cur_flags));
             out.push('\n');
             let mut ws = write_lock.lock().unwrap();
             let _ = ws.write_all(out.as_bytes());
@@ -3127,7 +3336,8 @@ if control_echo || control_quiet || control_noecho {
         // item. Built after the job, a 7 s run-shell showed nothing at all
         // for 7 s and then `%begin` and `%end` together (issue #793 follow
         // up). Notifications may arrive between the two lines, as in tmux.
-        // From here to the written reply no `continue` leaves the iteration.
+        // From here to the written reply no `continue` leaves the iteration
+        // without clearing cmd_busy.
         cmd_busy.store(true, std::sync::atomic::Ordering::Release);
         let early_begin = focus_err.is_none()
             && matches!(cmd_name, "run-shell" | "run" | "if-shell" | "if");
@@ -3137,7 +3347,7 @@ if control_echo || control_quiet || control_noecho {
                 head.push_str(trimmed);
                 head.push('\n');
             }
-            head.push_str(&control::format_begin(ts, cmd_counter));
+            head.push_str(&control::format_begin_flags(ts, cmd_counter, cur_flags));
             head.push('\n');
             let mut ws = write_lock.lock().unwrap();
             let _ = ws.write_all(head.as_bytes());
@@ -3172,6 +3382,37 @@ if control_echo || control_quiet || control_noecho {
             }
         };
 
+        // if-shell answers its own block and hands its branch back to be
+        // queued here, each command of it answering its own block (#1088).
+        let mut if_branch: Option<String> = None;
+        let response_result = match response_result {
+            Some(Ok(reply)) if reply == IF_SHELL_BLOCK_DONE => {
+                // A shell condition: the block ends before the shell runs.
+                let end = format!("{}\n", control::format_end_flags(ts, cmd_counter, cur_flags));
+                let mut ws = write_lock.lock().unwrap();
+                let _ = ws.write_all(end.as_bytes());
+                let _ = ws.flush();
+                drop(ws);
+                let next = resp_r.recv().unwrap_or_default();
+                if let Some(err) = next.strip_prefix("\u{0001}ERR\u{0001}") {
+                    // Its block is over, so the error is a line of its own.
+                    let mut ws = write_lock.lock().unwrap();
+                    let _ = ws.write_all(format!("{}\n", err).as_bytes());
+                    let _ = ws.flush();
+                } else if next.starts_with(IF_SHELL_BRANCH) {
+                    if_branch = Some(next);
+                }
+                cmd_busy.store(false, std::sync::atomic::Ordering::Release);
+                queue_if_shell_branch(&mut pending, &mut next_group, if_branch, cur_flags);
+                continue;
+            }
+            Some(Ok(reply)) if reply.starts_with(IF_SHELL_BRANCH) => {
+                if_branch = Some(reply);
+                Some(Ok(String::new()))
+            }
+            other => other,
+        };
+
         // Acquire write lock for the ENTIRE %begin … %end sequence so
         // notifications from the notification thread never interleave
         // with command responses.  This matches real tmux's single-
@@ -3191,7 +3432,7 @@ if control_echo || control_quiet || control_noecho {
             }
 
             // Send %begin
-            out.push_str(&control::format_begin(ts, cmd_counter));
+            out.push_str(&control::format_begin_flags(ts, cmd_counter, cur_flags));
             out.push('\n');
         }
 
@@ -3212,9 +3453,9 @@ if control_echo || control_quiet || control_noecho {
                     }
                 }
                 let footer = if is_error {
-                    control::format_error(ts, cmd_counter)
+                    control::format_error_flags(ts, cmd_counter, cur_flags)
                 } else {
-                    control::format_end(ts, cmd_counter)
+                    control::format_end_flags(ts, cmd_counter, cur_flags)
                 };
                 out.push_str(&footer);
                 out.push('\n');
@@ -3230,13 +3471,13 @@ if control_echo || control_quiet || control_noecho {
             }
             Some(Err(_)) => {
                 out.push_str("command timed out\n");
-                out.push_str(&control::format_error(ts, cmd_counter));
+                out.push_str(&control::format_error_flags(ts, cmd_counter, cur_flags));
                 out.push('\n');
                 failed = true;
             }
             None => {
                 // Command dispatched without response channel (fire and forget)
-                out.push_str(&control::format_end(ts, cmd_counter));
+                out.push_str(&control::format_end_flags(ts, cmd_counter, cur_flags));
                 out.push('\n');
             }
         }
@@ -3250,9 +3491,12 @@ if control_echo || control_quiet || control_noecho {
         // cmdq_remove_group after CMD_RETURN_ERROR), so `set-buffer ... ;
         // paste-buffer ...` never pastes when set-buffer fails (issue #813).
         // `pending` only ever holds the rest of the current line.
+        // An if-shell branch is a list of its own: its failure drops the rest
+        // of the branch and the outer line goes on.
         if failed {
-            pending.clear();
+            pending.retain(|q| q.group != cur_group);
         }
+        queue_if_shell_branch(&mut pending, &mut next_group, if_branch, cur_flags);
     }
 
     // Deregister and clean up.
@@ -3333,8 +3577,10 @@ if run_shell_negotiated && caller_cwd.is_none() {
     return;
 }
 
-// Set short read timeout for batched command processing
-let _ = r.get_ref().set_read_timeout(Some(Duration::from_millis(10)));
+// Short read timeout for batched command processing; a persistent reader
+// with nothing deferred waits long instead (reader_read_timeout).
+let mut read_timeout = reader_read_timeout(persistent, false);
+let _ = r.get_ref().set_read_timeout(Some(read_timeout));
 
 // Process commands in a loop to handle batching
 let mut attached_sent = false;
@@ -3349,9 +3595,15 @@ let mut pending_chain: Vec<String> = Vec::new();
 // CMD_RETURN_WAIT, cmd-queue.c marks it CMDQ_WAITING) and `cmd` runs only once
 // the job's callback continues the queue. The shell itself runs on its own
 // thread so this reader keeps reading; the receiver disconnects when it ends.
-// The 10 ms read timeout above brings the loop back here to release it.
+// The 10 ms read timeout (reader_read_timeout, short while a chain is
+// deferred) brings the loop back here to release it.
 let mut deferred_chains: Vec<(mpsc::Receiver<()>, Vec<String>)> = Vec::new();
 loop {
+    let want_timeout = reader_read_timeout(persistent, !deferred_chains.is_empty());
+    if want_timeout != read_timeout {
+        read_timeout = want_timeout;
+        let _ = r.get_ref().set_read_timeout(Some(read_timeout));
+    }
     if pending_chain.is_empty() && line.trim().is_empty() && !deferred_chains.is_empty() {
         if let Some(i) = deferred_chains.iter().position(|(done, _)| {
             matches!(done.try_recv(), Err(mpsc::TryRecvError::Disconnected))
@@ -4552,6 +4804,50 @@ match cmd {
         }
     }
     "kill-session" | "kill-ses" => {
+        // Like kill-server, this connection may be the one ending this
+        // server (directly, or through send_control_to_port to its own port),
+        // and it reads until the server is gone: the exit must not wait on it.
+        release_one_shot();
+        // #798: `-g` in the shared server ends the group too; no op anywhere else.
+        crate::server::shared::note_group_kill_on_connection(&parsed);
+        // tmux reads `aCgf:t:` (cmd-kill-session.c): -f needs -a and no -C,
+        // -C only clears the alert flags, -a ends every session but the
+        // target. All three used to fall through to ending the target.
+        let filter = crate::commands::own_flag_value("kill-session", &args, 'f');
+        let flag_a = crate::commands::own_flag_set("kill-session", &args, 'a');
+        let flag_c = crate::commands::own_flag_set("kill-session", &args, 'C');
+        let mut flags_handled = true;
+        if filter.is_some() && (!flag_a || flag_c) {
+            let _ = writeln!(write_stream, "ERROR: -f only valid with -a");
+            let _ = write_stream.flush();
+            write_stream.mark_error();
+        } else if flag_c {
+            let (rtx, rrx) = mpsc::channel::<String>();
+            let _ = tx.send(CtrlReq::RunCommand("kill-session -C".to_string(), rtx));
+            let _ = rrx.recv_timeout(Duration::from_secs(5));
+        } else if flag_a {
+            match kill_other_sessions_on_connection(&tx, raw_target.as_deref(), filter) {
+                Ok(end_self) => {
+                    if !persistent {
+                        let _ = write!(write_stream, "OK\n");
+                        let _ = write_stream.flush();
+                    }
+                    if end_self {
+                        let _ = tx.send(CtrlReq::KillSession);
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(write_stream, "ERROR: {}", e);
+                    let _ = write_stream.flush();
+                    write_stream.mark_error();
+                }
+            }
+        } else {
+            flags_handled = false;
+        }
+        if flags_handled {
+            if !persistent && pending_chain.is_empty() { break; }
+        } else
         // If -t <target> is given, kill that session instead of self.
         // The target may be specified without the -L socket-name namespace
         // prefix (e.g. "worker1" instead of "ns1__worker1"), so if the raw
@@ -6241,7 +6537,16 @@ match cmd {
     }
     "select-layout" | "selectl" => {
         let layout = args.iter().find(|a| !a.starts_with('-')).unwrap_or(&"tiled").to_string();
-        let _ = tx.send(CtrlReq::SelectLayout(layout));
+        // A layout string that does not fit the window is refused with
+        // tmux's cause (#1142): exit 1 on the CLI, the status line from the
+        // command prompt.
+        let (rtx, rrx) = mpsc::channel::<String>();
+        let _ = tx.send(CtrlReq::SelectLayout(layout, Some(rtx)));
+        let refused = rrx.recv_timeout(Duration::from_millis(2000)).unwrap_or_default();
+        if !refused.is_empty() {
+            let _ = writeln!(write_stream, "ERROR: {}", refused);
+            if !persistent && pending_chain.is_empty() { break; }
+        }
     }
     "next-layout" | "nextl" => {
         let _ = tx.send(CtrlReq::NextLayout);
@@ -6524,15 +6829,34 @@ match cmd {
         if !persistent && pending_chain.is_empty() { break; }
     }
     "wait-for" => {
-        let lock = args.iter().any(|a| *a == "-L");
-        let signal = args.iter().any(|a| *a == "-S");
-        let unlock = args.iter().any(|a| *a == "-U");
-        let channel = args.iter().find(|a| !a.starts_with('-')).unwrap_or(&"").to_string();
+        // Flags as getopt reads them, so `wait-for -S -- -name` names `-name`.
+        let (flags, at) = crate::cli::options_and_operand_start("wait-for", &args);
+        let lock = flags.contains('L');
+        let signal = flags.contains('S');
+        let unlock = flags.contains('U');
+        let channel = args.get(at).map(|a| a.to_string()).unwrap_or_default();
         let op = if lock { WaitForOp::Lock }
             else if signal { WaitForOp::Signal }
             else if unlock { WaitForOp::Unlock }
             else { WaitForOp::Wait };
-        let _ = tx.send(CtrlReq::WaitFor(channel, op));
+        // A one-shot `wait-for ch` or a queued `-L` holds its reply (and the
+        // rest of its list) until the channel releases it; the CLI reads to
+        // EOF. An attached client's prompt or binding never blocks: a wait
+        // that would queue is dropped there.
+        let block = !persistent && matches!(op, WaitForOp::Wait | WaitForOp::Lock);
+        if block {
+            // A server exit must not wait for a parked connection.
+            release_one_shot();
+        }
+        let waiter = crate::server::wait_for::Waiter::new();
+        if tx.send(CtrlReq::WaitFor(channel, op, waiter.clone())).is_ok() {
+            let sock = r.get_ref();
+            let outcome = waiter.wait(block, crate::server::wait_for::CLIENT_CHECK_TICK,
+                &mut || crate::server::wait_for::peer_gone(sock));
+            if let crate::server::wait_for::WaitState::Failed(msg) = outcome {
+                let _ = writeln!(write_stream, "ERROR: {}", msg);
+            }
+        }
     }
     "display-menu" | "menu" => {
         let mut x_pos: Option<i16> = None;
@@ -6600,9 +6924,23 @@ match cmd {
         // the command string.
         match crate::popup::parse_display_popup_args(&args) {
             Ok(req) => {
-                // Default close-on-exit = true (tmux parity: popup closes when command finishes)
-                let close_on_exit = !req.keep_open;
-                let _ = tx.send(CtrlReq::DisplayPopup(req, close_on_exit));
+                if persistent {
+                    // An attached client's binding or prompt: nothing waits.
+                    let _ = tx.send(CtrlReq::DisplayPopup(req, None));
+                } else {
+                    // A command line waits until the popup closes and exits
+                    // with its command's status, as tmux's does
+                    // (cmd-display-menu.c:696-703, popup.c:266-283). The
+                    // reply is empty when it does not wait or the status is 0.
+                    let (rtx, rrx) = mpsc::channel::<String>();
+                    let _ = tx.send(CtrlReq::DisplayPopup(req, Some(rtx)));
+                    if let Ok(reply) = rrx.recv() {
+                        if !reply.is_empty() {
+                            let _ = writeln!(write_stream, "{}", reply);
+                            let _ = write_stream.flush();
+                        }
+                    }
+                }
             }
             Err(e) => {
                 let _ = writeln!(write_stream, "ERROR: display-popup: {}", e);
@@ -6649,7 +6987,13 @@ match cmd {
             // This client is part of the session, so it will be detached too.
             attached_sent = false;
         } else if detach_all_others {
-            let _ = tx.send(CtrlReq::DetachAllOtherClients(client_id, kill_parent));
+            // -a keeps the sender and the client -t names (tmux: every
+            // client but the target client).
+            let keep = target_str.as_ref().map(|t| match t.trim_start_matches('%').parse::<u64>() {
+                Ok(n) => format!("/dev/pts/{}", n),
+                Err(_) => t.clone(),
+            });
+            let _ = tx.send(CtrlReq::DetachAllOtherClients(client_id, keep, kill_parent));
             // Current client stays attached.
         } else if let Some(cid) = target_cid_numeric {
             if cid == client_id {
@@ -6694,6 +7038,9 @@ match cmd {
             let all = args.iter().any(|a| *a == "-a" || *a == "--all");
             let _ = tx.send(CtrlReq::KillServerScoped(all));
         } else {
+            // The exit must not wait for this connection: it is held open
+            // until the server is gone, on purpose.
+            release_one_shot();
             let _ = tx.send(CtrlReq::KillServer);
             // Hold this one-shot connection open until the server exits: the
             // caller reads it until EOF and force-kills the pid 50ms after,
@@ -7029,6 +7376,32 @@ match cmd {
         if !persistent && pending_chain.is_empty() { break; }
     }
     "new-session" | "new" => {
+        // #798: `new-session -t` in the shared server joins the group there;
+        // None in a per session server, which goes on below unchanged.
+        if let Some(made) = crate::server::shared::grouped_start_on_connection(&parsed) {
+            match made {
+                Ok((name, detached)) => {
+                    if !detached && !from_startup_config {
+                        let _ = tx.send(CtrlReq::SwitchClient(name.clone(), 't', None));
+                    }
+                    if persistent {
+                        let _ = tx.send(CtrlReq::StatusMessage(format!("created session '{}'", name)));
+                    } else {
+                        let _ = write!(write_stream, "OK\n");
+                        let _ = write_stream.flush();
+                    }
+                }
+                Err(e) => {
+                    if persistent {
+                        let _ = tx.send(CtrlReq::StatusMessage(e));
+                    } else {
+                        let _ = writeln!(write_stream, "ERROR: {}", e);
+                        let _ = write_stream.flush();
+                    }
+                }
+            }
+            if !persistent && pending_chain.is_empty() { break; }
+        } else
         // new-session -t target: set session group on this server
         if let Some(target) = args.windows(2).find(|w| w[0] == "-t").map(|w| w[1].to_string()) {
             let _ = tx.send(CtrlReq::SetSessionGroup(target));
@@ -7434,7 +7807,13 @@ match cmd {
         line.clear();
         continue;
     }
-    // Try to read next command for batching (with timeout)
+    // Try to read next command for batching (with timeout). A run-shell this
+    // command deferred needs the short timeout from this read on.
+    let want_timeout = reader_read_timeout(persistent, !deferred_chains.is_empty());
+    if want_timeout != read_timeout {
+        read_timeout = want_timeout;
+        let _ = r.get_ref().set_read_timeout(Some(read_timeout));
+    }
     line.clear();
     match r.read_line(&mut line) {
         Ok(0) => {
@@ -7511,6 +7890,49 @@ match cmd {
             }
         }
     }
+}
+
+/// `kill-session -a [-t keep] [-f filter]` run by this server: every other
+/// session of its namespace ends (cmd-kill-session.c, cmd_kill_session_all),
+/// the target is kept, and the target is this session when `-t` is absent or
+/// names it. `Ok(true)`: this session is not the kept one (and passes the
+/// filter), so the caller ends it after it has answered. A `-t` that names no
+/// session of the namespace is tmux's `can't find session`, and nothing ends.
+fn kill_other_sessions_on_connection(
+    tx: &TargetedSender<'_>,
+    raw_target: Option<&str>,
+    filter: Option<&str>,
+) -> Result<bool, String> {
+    let ns = crate::server::server_namespace();
+    let (rtx, rrx) = mpsc::channel::<String>();
+    let _ = tx.inner.send(CtrlReq::SessionInfo(rtx));
+    let self_name = rrx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "kill-session: the server did not answer".to_string())?
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let own = crate::session::session_name_base(ns.as_deref(), &self_name);
+    let spec = raw_target
+        .map(crate::cli::strip_exact_match_prefix)
+        .map(|t| t.split(':').next().unwrap_or(t))
+        .filter(|s| !s.is_empty() && *s != self_name);
+    let keep = match spec {
+        None => own.clone(),
+        Some(name) => {
+            let base = crate::session::namespaced_session_base(ns.as_deref(), name);
+            if crate::session::registry_case_variant(&base).is_some()
+                || !std::path::Path::new(&crate::paths::port_file(&base)).exists()
+            {
+                return Err(format!("can't find session: {}", name));
+            }
+            base
+        }
+    };
+    crate::session::kill_other_sessions(ns.as_deref(), &keep, Some(&own), filter);
+    Ok(keep != own && filter.map_or(true, |f| crate::session::session_filter_true(&own, f)))
 }
 
 /// Dispatch a command from a control mode client.
@@ -8456,7 +8878,11 @@ fn dispatch_control_command(
             if detach_session {
                 let _ = tx.send(CtrlReq::DetachAllClients(kill_parent));
             } else if detach_all_others {
-                let _ = tx.send(CtrlReq::DetachAllOtherClients(client_id, kill_parent));
+                let keep = target_str.map(|t| match t.trim_start_matches('%').parse::<u64>() {
+                    Ok(n) => format!("/dev/pts/{}", n),
+                    Err(_) => t,
+                });
+                let _ = tx.send(CtrlReq::DetachAllOtherClients(client_id, keep, kill_parent));
             } else if let Some(t) = target_str {
                 // `%N` and `N` name the client listed as /dev/pts/N, as on
                 // the attached route.
@@ -8472,8 +8898,31 @@ fn dispatch_control_command(
             true
         }
         "kill-session" => {
-            let _ = tx.send(CtrlReq::KillSession);
-            let _ = resp_tx.send(String::new());
+            // The same flags as the connection arm (cmd-kill-session.c).
+            let filter = crate::commands::own_flag_value("kill-session", args, 'f');
+            let flag_a = crate::commands::own_flag_set("kill-session", args, 'a');
+            let flag_c = crate::commands::own_flag_set("kill-session", args, 'C');
+            if filter.is_some() && (!flag_a || flag_c) {
+                let _ = resp_tx.send("\u{0001}ERR\u{0001}-f only valid with -a".to_string());
+            } else if flag_c {
+                let (rtx, rrx) = mpsc::channel::<String>();
+                let _ = tx.send(CtrlReq::RunCommand("kill-session -C".to_string(), rtx));
+                let _ = rrx.recv_timeout(Duration::from_secs(5));
+                let _ = resp_tx.send(String::new());
+            } else if flag_a {
+                match kill_other_sessions_on_connection(tx, raw_target, filter) {
+                    Ok(end_self) => {
+                        let _ = resp_tx.send(String::new());
+                        if end_self {
+                            let _ = tx.send(CtrlReq::KillSession);
+                        }
+                    }
+                    Err(e) => { let _ = resp_tx.send(format!("\u{0001}ERR\u{0001}{}", e)); }
+                }
+            } else {
+                let _ = tx.send(CtrlReq::KillSession);
+                let _ = resp_tx.send(String::new());
+            }
             true
         }
         "kill-server" => {
@@ -8494,7 +8943,13 @@ fn dispatch_control_command(
         }
         "select-layout" | "selectl" => {
             if let Some(layout) = args.first() {
-                let _ = tx.send(CtrlReq::SelectLayout(layout.to_string()));
+                let (rtx, rrx) = mpsc::channel::<String>();
+                let _ = tx.send(CtrlReq::SelectLayout(layout.to_string(), Some(rtx)));
+                let refused = rrx.recv_timeout(Duration::from_millis(2000)).unwrap_or_default();
+                if !refused.is_empty() {
+                    let _ = resp_tx.send(format!("\u{0001}ERR\u{0001}{}", refused));
+                    return true;
+                }
             }
             let _ = resp_tx.send(String::new());
             true
@@ -8853,14 +9308,25 @@ fn dispatch_control_command(
             true
         }
         "wait-for" | "wait" => {
-            let op = if args.iter().any(|a| *a == "-L") { WaitForOp::Lock }
-                     else if args.iter().any(|a| *a == "-U") { WaitForOp::Unlock }
-                     else if args.iter().any(|a| *a == "-S") { WaitForOp::Signal }
+            let (flags, at) = crate::cli::options_and_operand_start("wait-for", args);
+            let op = if flags.contains('L') { WaitForOp::Lock }
+                     else if flags.contains('U') { WaitForOp::Unlock }
+                     else if flags.contains('S') { WaitForOp::Signal }
                      else { WaitForOp::Wait };
-            if let Some(channel) = args.iter().find(|a| !a.starts_with('-')) {
-                let _ = tx.send(CtrlReq::WaitFor(channel.to_string(), op));
+            // A control client's queue does not stop here: the request is
+            // applied, and a wait that would queue is dropped.
+            let mut reply = String::new();
+            if let Some(channel) = args.get(at) {
+                let waiter = crate::server::wait_for::Waiter::new();
+                if tx.send(CtrlReq::WaitFor(channel.to_string(), op, waiter.clone())).is_ok() {
+                    if let crate::server::wait_for::WaitState::Failed(msg) =
+                        waiter.wait(false, Duration::from_secs(5), &mut || false)
+                    {
+                        reply = format!("\u{0001}ERR\u{0001}{}", msg);
+                    }
+                }
             }
-            let _ = resp_tx.send(String::new());
+            let _ = resp_tx.send(reply);
             true
         }
         "refresh-client" | "refresh" => {
@@ -9069,71 +9535,69 @@ fn dispatch_control_command(
                 let _ = resp_tx.send("\u{0001}ERR\u{0001}usage: if-shell [-bF] [-t target-pane] shell-command command [command]".to_string());
                 return true;
             }
-            let client = Some(crate::types::ClientSel::Id(client_id));
-            let success = if_shell_condition(tx, &positional[0], format_mode, target_failed, client);
-            let chosen = if success { positional.get(1) } else { positional.get(2) };
-            let Some(chosen) = chosen else {
-                let _ = resp_tx.send(String::new());
-                return true;
+            let background = if_shell_background(args);
+            // tmux answers the if-shell item with its own block and queues the
+            // chosen branch as new items after it (cmd-if-shell.c:99-100 and
+            // :169-170), each command of which answers its own block
+            // (cmd-queue.c:592 and :652). The branch goes back to the control
+            // loop as IF_SHELL_BRANCH, which queues it. Running it here put the
+            // if-shell and its whole branch in one block (#1088).
+            let branch_reply = |chosen: Option<&String>| -> String {
+                match chosen {
+                    Some(text) => format!("{}{}{}", IF_SHELL_BRANCH, if background { 'b' } else { 'w' }, text),
+                    None => String::new(),
+                }
             };
-            // tmux inserts the branch right after the if-shell item
-            // (cmd-if-shell.c cmdq_insert_after), and a control client sees
-            // its output inside the same guard. Each command of the branch
-            // runs through this dispatcher, its output collected in order; the
-            // first error ends the branch and becomes the block's %error.
-            let mut body = String::new();
-            // A `command-alias` in the branch runs what it stands for, as
-            // anywhere else (cmd_parse_expand_alias), and is not expanded again.
-            let mut branch: Vec<Vec<String>> = Vec::new();
-            for sub in crate::config::split_chained_commands_pub(chosen) {
-                let toks = parse_command_line(&sub);
-                match crate::command_alias::read(aliases).expand(&toks) {
-                    Some(commands) => branch.extend(commands),
-                    None => branch.push(toks),
-                }
-            }
-            for toks in branch {
-                let Some(name) = toks.first().map(|s| s.as_str()) else { continue };
-                let sub_args: Vec<&str> = toks[1..].iter().map(|s| s.as_str()).collect();
-                let sub_raw = sub_args.windows(2).find(|w| w[0] == "-t").map(|w| w[1]);
-                let pt = sub_raw.map(parse_target).unwrap_or_default();
-                let filtered = without_outer_target(name, &sub_args);
-                // The branch's own -t is resolved like any command's: a target
-                // naming nothing is its error, and a good one is what its
-                // requests run against.
-                let mut sub_target: Option<crate::types::TempTarget> = None;
-                let mut sub_failed = false;
-                if sub_raw.is_some() {
-                    let mut spec = crate::types::TempTarget::from_parsed(&pt);
-                    spec.session = explicit_target_session(name, sub_raw);
-                    spec.pane_check_only = pt.pane.is_some() && pane_checked_not_focused(name, pt.pane_is_id);
-                    match validate_target(tx.inner, spec) {
-                        Ok(r) if r.win.is_some() || r.pane.is_some() => sub_target = Some(r),
-                        Ok(_) => {}
-                        Err(_) if target_can_fail(name) => sub_failed = true,
-                        Err(e) => {
-                            body.push_str(&e);
-                            let _ = resp_tx.send(format!("\u{0001}ERR\u{0001}{}", body));
-                            return true;
-                        }
-                    }
-                }
-                let sub_tx = TargetedSender::new(tx.inner, sub_target);
-                let (stx, srx) = mpsc::channel::<String>();
-                let answered = dispatch_control_command(
-                    name, &filtered, &sub_tx, stx, pt.pane, pt.pane_is_id, sub_raw, client_id, readonly, sub_failed, aliases,
-                );
-                if !answered { continue; }
-                let text = srx.recv_timeout(Duration::from_secs(15)).unwrap_or_default();
-                if let Some(err) = text.strip_prefix("\u{0001}ERR\u{0001}") {
-                    body.push_str(err);
-                    let _ = resp_tx.send(format!("\u{0001}ERR\u{0001}{}", body));
+            let unknown_in = |text: &str| -> Option<String> {
+                crate::config::split_chained_commands_pub(text).iter().find_map(|sub| {
+                    let name = parse_command_line(sub).into_iter().next()?;
+                    let known = is_catalog_command(&name)
+                        || is_control_extension_command(&name)
+                        || crate::command_alias::read(aliases).contains_key(&name);
+                    (!known).then_some(name)
+                })
+            };
+            let client = Some(crate::types::ClientSel::Id(client_id));
+            if format_mode {
+                // -F decides and parses the branch inside the if-shell item: a
+                // branch that does not parse is the if-shell's own error, and
+                // none of it runs (cmd-if-shell.c:88-97, args_make_commands_now).
+                let success = if_shell_condition(tx, &positional[0], true, target_failed, client);
+                let chosen = if success { positional.get(1) } else { positional.get(2) };
+                if let Some(name) = chosen.and_then(|text| unknown_in(text)) {
+                    let _ = resp_tx.send(format!("\u{0001}ERR\u{0001}unknown command: {}", name));
                     return true;
                 }
-                body.push_str(&text);
-                if !text.is_empty() && !text.ends_with('\n') { body.push('\n'); }
+                let _ = resp_tx.send(branch_reply(chosen));
+                return true;
             }
-            let _ = resp_tx.send(body.trim_end_matches('\n').to_string());
+            // A shell condition: the if-shell item's block ends before the
+            // shell runs (cmd_if_shell_exec returns CMD_RETURN_WAIT and
+            // cmdq_fire_command prints the `end` guard on return), and the
+            // job's callback queues the branch once the shell exits.
+            // The shell runs on a thread of its own so the control loop can
+            // write the `%end` while it runs.
+            let _ = resp_tx.send(IF_SHELL_BLOCK_DONE.to_string());
+            // A branch that does not parse is reported on a line of its own,
+            // its block long ended, and nothing of it runs
+            // (cmd_if_shell_callback, cmdq_error on the waiting item).
+            let replies: Vec<String> = (1..=2)
+                .map(|i| match positional.get(i) {
+                    Some(text) => match unknown_in(text) {
+                        Some(name) => format!("\u{0001}ERR\u{0001}unknown command: {}", name),
+                        None => branch_reply(Some(text)),
+                    },
+                    None => String::new(),
+                })
+                .collect();
+            let condition = positional[0].clone();
+            let inner = tx.inner.clone();
+            let target = tx.target.clone();
+            std::thread::spawn(move || {
+                let tx = TargetedSender::new(&inner, target);
+                let success = if_shell_condition(&tx, &condition, false, target_failed, client);
+                let _ = resp_tx.send(replies[if success { 0 } else { 1 }].clone());
+            });
             true
         }
         "swap-window" | "swapw" => {
@@ -9390,3 +9854,11 @@ mod tests_list_trailing_newline;
 #[cfg(test)]
 #[path = "../../tests-rs/test_issue1051_spawn_operands.rs"]
 mod tests_issue1051_spawn_operands;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_issue1088_cc_if_shell_blocks.rs"]
+mod tests_issue1088_cc_if_shell_blocks;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_idle_attached_wakeups.rs"]
+mod tests_idle_attached_wakeups;

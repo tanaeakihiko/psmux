@@ -89,8 +89,8 @@ impl PopupLook {
 /// [-c target-client] [-d start-directory] [-e environment] [-h height]
 /// [-s style] [-S border-style] [-t target-pane] [-T title] [-w width]
 /// [-x position] [-y position] [shell-command]`, plus psmux's `-K` (keep the
-/// popup open after the command exits). psmux reads `-c` as a start directory,
-/// as it always has.
+/// popup open after the command exits, even with `-E`). psmux reads `-c` as a
+/// start directory, as it always has.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DisplayPopupArgs {
     pub width: Option<String>,
@@ -100,6 +100,8 @@ pub struct DisplayPopupArgs {
     pub close_on_exit: u8,
     /// psmux `-K`.
     pub keep_open: bool,
+    /// `-k`: any key closes the popup once its command has exited.
+    pub close_any_key: bool,
     /// `-C`: close the popup that is open.
     pub close_existing: bool,
     /// `-B`: no border at all.
@@ -112,6 +114,52 @@ pub struct DisplayPopupArgs {
     pub env: Vec<(String, String)>,
     /// The shell command, its words joined with single spaces.
     pub command: String,
+}
+
+/// When a popup closes, as tmux's `POPUP_CLOSEEXIT`, `POPUP_CLOSEEXITZERO`
+/// and `POPUP_CLOSEANYKEY` decide it (cmd-display-menu.c:676-690, popup.c:
+/// 430-436 and 500-501 at tag 3.8), plus psmux's `-K`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PopupClose {
+    /// Number of `-E`: with none the popup stays open when its command
+    /// exits, with one it closes, with two only when the exit status is 0.
+    pub exit_flags: u8,
+    /// `-k`: any key closes the popup once its command has exited.
+    pub any_key: bool,
+    /// psmux's `-K`: the popup stays open when its command exits, whatever
+    /// `-E` says.
+    pub keep_open: bool,
+}
+
+impl PopupClose {
+    pub fn from_args(req: &DisplayPopupArgs) -> Self {
+        Self { exit_flags: req.close_on_exit.min(2), any_key: req.close_any_key, keep_open: req.keep_open }
+    }
+
+    /// Whether the popup closes when its command exits with `status`
+    /// (popup_job_complete_cb).
+    pub fn closes_on_exit(&self, status: u32) -> bool {
+        !self.keep_open
+            && match self.exit_flags {
+                0 => false,
+                1 => true,
+                _ => status == 0,
+            }
+    }
+
+    /// Whether a key a client sent to the popup closes it, `key` being the
+    /// bytes it forwards. As popup_key_cb: Escape and C-c close a popup with
+    /// no `-E` at once and any popup once its command has exited, where they
+    /// go to the command while it runs under `-E`; with `-k` any key closes
+    /// it once the command has exited. `q` after the exit is psmux's own,
+    /// which it always had.
+    pub fn closes_on_key(&self, key: &[u8], exited: bool) -> bool {
+        let escape_or_ctrl_c = key == b"\x1b" || key == b"\x03";
+        if escape_or_ctrl_c && (self.exit_flags == 0 || exited) {
+            return true;
+        }
+        exited && !key.is_empty() && (self.any_key || key == b"q")
+    }
 }
 
 /// Parse `display-popup` arguments (the words after the command name).
@@ -144,7 +192,8 @@ pub fn parse_display_popup_args<S: AsRef<str>>(args: &[S]) -> Result<DisplayPopu
                     'C' => out.close_existing = true,
                     'E' => out.close_on_exit = out.close_on_exit.saturating_add(1),
                     'K' => out.keep_open = true,
-                    'k' | 'N' => {}
+                    'k' => out.close_any_key = true,
+                    'N' => {}
                     _ => return Err(format!("unknown flag -{}", flag)),
                 }
                 continue;
@@ -375,10 +424,13 @@ pub fn open_display_popup(
     app: &mut AppState,
     req: DisplayPopupArgs,
     area: (u16, u16),
-    close_on_exit: bool,
     shell_when_empty: bool,
     session_name: &str,
 ) {
+    let close = PopupClose::from_args(&req);
+    // Whatever this call does, the popup open now goes away: closed by -C or
+    // replaced by the new one.
+    release_popup_waiters(app);
     if req.close_existing {
         if matches!(app.mode, Mode::PopupMode { .. }) {
             app.mode = Mode::Passthrough;
@@ -418,6 +470,7 @@ pub fn open_display_popup(
             env,
             &app.env_scopes.child_removals(&app.environment),
             app.host_colors.as_ref(),
+            &crate::format::expand_format(&app.default_shell, &app),
         )
     } else {
         None
@@ -429,6 +482,8 @@ pub fn open_display_popup(
         style: req.style,
     };
     let failed = shell_when_empty && pane.is_none();
+    app.popup_serial = app.popup_serial.wrapping_add(1);
+    app.popup_exit = None;
     app.mode = Mode::PopupMode {
         command: req.command,
         // PTY spawn failed: a static, closable popup so the user is never
@@ -437,11 +492,114 @@ pub fn open_display_popup(
         process: None,
         width,
         height,
-        close_on_exit: close_on_exit || failed,
+        close,
         popup_pane: pane,
         scroll_offset: 0,
         look,
     };
+}
+
+/// The status a waiting command line gets when the popup goes away before its
+/// command has exited: tmux starts every popup at 128 + SIGHUP (popup.c:609)
+/// and only the command's exit replaces it.
+pub const POPUP_CLOSED_STATUS: u32 = 129;
+
+/// Whether the command line that opened the popup now open on `app` waits
+/// for it to close. tmux waits whenever it opens one (cmd-display-menu.c:
+/// 696-703); here only while a client is attached that can show it, since
+/// nobody could close the popup of a detached session (tmux refuses those
+/// with `no current client`). A popup whose command failed to start does not
+/// wait either, as tmux returns at once when popup_display fails.
+pub fn command_line_waits(app: &AppState) -> bool {
+    app.attached_clients > 0 && matches!(app.mode, Mode::PopupMode { popup_pane: Some(_), .. })
+}
+
+/// Starts a command line waiting for the popup just opened on `app`.
+pub fn wait_for_popup(app: &mut AppState, reply: std::sync::mpsc::Sender<String>) {
+    app.popup_waiters.push((app.popup_serial, reply));
+}
+
+/// What a waiting command line is sent for `status`: nothing for 0, so a
+/// popup that ends well answers as display-popup always did, else the
+/// number, which the command line exits with.
+pub fn popup_status_reply(status: u32) -> String {
+    if status == 0 { String::new() } else { status.to_string() }
+}
+
+/// How a command line's display-popup ends for the server's `reply`: the
+/// code to exit with, or an error to print (exit 1). An empty reply is 0:
+/// the popup's command ended well, or the call did not wait.
+pub fn command_line_outcome(reply: &str) -> Result<i32, String> {
+    let reply = reply.trim();
+    if let Some(msg) = reply.strip_prefix("ERROR: ") {
+        return Err(msg.to_string());
+    }
+    // Windows exit codes are u32 (0xC000013A for a Ctrl+C); exit takes them
+    // back unchanged from the i32.
+    Ok(reply.parse::<u32>().map(|n| n as i32).unwrap_or(0))
+}
+
+/// Notes the exit status of the open popup's command once it has exited, so
+/// the popup still reports it when it is closed later.
+pub fn note_popup_exit(app: &mut AppState) {
+    if app.popup_exit.is_some() {
+        return;
+    }
+    if let Mode::PopupMode { popup_pane: Some(ref mut pane), .. } = app.mode {
+        if let Ok(Some(status)) = pane.child.try_wait() {
+            app.popup_exit = Some(status.exit_code());
+        }
+    }
+}
+
+/// The reply for the popup open now, or the one that just went away.
+fn current_popup_reply(app: &mut AppState) -> String {
+    note_popup_exit(app);
+    popup_status_reply(app.popup_exit.unwrap_or(POPUP_CLOSED_STATUS))
+}
+
+/// Answers every waiting command line: the popup open now is about to go.
+fn release_popup_waiters(app: &mut AppState) {
+    if app.popup_waiters.is_empty() {
+        return;
+    }
+    let reply = current_popup_reply(app);
+    for (_, tx) in app.popup_waiters.drain(..) {
+        let _ = tx.send(reply.clone());
+    }
+}
+
+/// Answers the command lines whose popup has gone away (closed by a key, by
+/// its command's exit, or covered by another overlay), and all of them once
+/// the last client has detached. Called on every server loop; a no-op while
+/// nothing waits.
+///
+/// tmux's popup belongs to the client that shows it: when that client goes,
+/// server_client_lost clears its overlay (server-client.c:485-493 at tag
+/// 3.8), which DESTROYS the popup, and popup_free_cb hands pd->status to the
+/// waiting command (popup.c:278). pd->status is 128 + SIGHUP = 129 until the
+/// command exits (popup.c:609), then the command's own status; the reply here
+/// is the same (current_popup_reply).
+///
+/// psmux differs on purpose: the popup lives on the session, not the client,
+/// and is KEPT for the next attach. Nobody attached could close it, though,
+/// so without this the command line would wait until someone attached again:
+/// it returns now with tmux's status, and the popup stays open.
+pub fn settle_popup_waiters(app: &mut AppState) {
+    if app.popup_waiters.is_empty() {
+        return;
+    }
+    let reply = current_popup_reply(app);
+    let shown = app.attached_clients > 0
+        && matches!(app.mode, Mode::PopupMode { popup_pane: Some(_), .. });
+    let open = shown.then_some(app.popup_serial);
+    app.popup_waiters.retain(|(serial, tx)| {
+        if Some(*serial) == open {
+            return true;
+        }
+        let _ = tx.send(reply.clone());
+        false
+    });
 }
 
 /// The frame of the popup open on `app`, with the options read now (tmux
@@ -463,6 +621,81 @@ pub fn popup_frame_wire(app: &AppState, look: &PopupLook) -> (String, String, St
 
 // ── Popup pane creation ─────────────────────────────────────────────
 
+/// The process a popup (or floating pane) runs. `default_shell` is the
+/// session's `default-shell` with formats expanded; empty when unset.
+///
+/// tmux runs a popup command as a job through default-shell, which itself
+/// defaults to $SHELL, and opens default-shell for an empty popup. psmux
+/// hardcoded `pwsh -NoProfile -Command` for a command string and the
+/// SHELL/pwsh walk for an empty popup, whatever default-shell said. A popup
+/// now uses the shell a pane command uses: default-shell, else the SHELL
+/// variable. With neither set every branch builds exactly what it did before.
+pub(crate) fn popup_command_builder(command: &str, default_shell: &str) -> portable_pty::CommandBuilder {
+    // The SHELL variable, as the pane shell resolves it (cached_shell seeds
+    // from SHELL first and degrades a Store shell where it cannot start).
+    let env_shell = crate::pane::shell_from_env()
+        .and_then(|_| crate::pane::cached_shell().map(str::to_string));
+    popup_command_builder_with(command, default_shell, env_shell)
+}
+
+/// [`popup_command_builder`] with the SHELL variable's shell passed in, so
+/// the rule is testable without the process environment.
+pub(crate) fn popup_command_builder_with(command: &str, default_shell: &str, env_shell: Option<String>) -> portable_pty::CommandBuilder {
+    let configured = crate::pane::command_shell_for(default_shell);
+    let shell = configured.clone().or(env_shell);
+    if command.trim().is_empty() {
+        // tmux parity (#351): an empty popup is an interactive shell.
+        // Without default-shell the pane shell already follows SHELL.
+        return if configured.is_some() {
+            crate::pane::build_default_shell(default_shell, true, false)
+        } else {
+            crate::pane::build_command(None, true, false)
+        };
+    }
+    if command.trim_start().starts_with("-- ") {
+        // The `-- prog args...` argv form (#582) that new-pane's parser
+        // emits for a multi-token command after `--`. Handed to
+        // `pwsh -Command` it was the string "-- cmd.exe /q /k", which pwsh
+        // rejects at once, so the floating pane died as soon as it was made
+        // (issue #793 follow up). The tiled panes' builder decodes it.
+        return crate::pane::build_command_in(Some(command), shell.as_deref(), true, false);
+    }
+    #[cfg(windows)]
+    {
+        let is_powershell = shell.as_deref().map(|s| {
+            let stem = std::path::Path::new(s).file_stem()
+                .and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+            stem == "pwsh" || stem == "powershell"
+        });
+        match (shell.as_deref(), is_powershell) {
+            // A non PowerShell shell runs the command the way a pane
+            // command runs through it (`<shell> -c`, cmd `/S /C`).
+            (Some(s), Some(false)) => {
+                return crate::pane::build_command_in(Some(command), Some(s), true, false);
+            }
+            // pwsh/powershell named by default-shell or SHELL: the same
+            // fast, profile free invocation as before, with that program.
+            (Some(s), _) => {
+                let mut builder = portable_pty::CommandBuilder::new(s);
+                builder.args(["-NoProfile", "-Command", command]);
+                return builder;
+            }
+            // Neither default-shell nor SHELL: exactly today's popup.
+            (None, _) => {
+                let mut builder = portable_pty::CommandBuilder::new("pwsh");
+                builder.args(["-NoProfile", "-Command", command]);
+                return builder;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let mut builder = portable_pty::CommandBuilder::new(shell.as_deref().unwrap_or("sh"));
+        builder.args(["-c", command]);
+        builder
+    }
+}
+
 /// Spawn a PTY-backed `Pane` for use inside a popup overlay.
 ///
 /// This reuses the same PTY infrastructure as regular panes (ConPTY,
@@ -478,6 +711,7 @@ pub fn create_popup_pane(
     environment: &std::collections::HashMap<String, String>,
     env_removals: &[String],
     host_colors: Option<&crate::types::HostColors>,
+    default_shell: &str,
 ) -> Option<Pane> {
     let pty_sys = portable_pty::native_pty_system();
     let pty_size = portable_pty::PtySize {
@@ -488,26 +722,7 @@ pub fn create_popup_pane(
     };
     let pair = pty_sys.openpty(pty_size).ok()?;
 
-    let mut cmd_builder = if command.trim().is_empty() {
-        crate::pane::build_command(None, true, false)
-    } else if command.trim_start().starts_with("-- ") {
-        // The `-- prog args...` argv form (#582) that new-pane's parser
-        // emits for a multi-token command after `--`. Handed to
-        // `pwsh -Command` it was the string "-- cmd.exe /q /k", which pwsh
-        // rejects at once, so the floating pane died as soon as it was made
-        // (issue #793 follow up). The tiled panes' builder decodes it.
-        crate::pane::build_command(Some(command), true, false)
-    } else {
-        let mut builder = portable_pty::CommandBuilder::new(
-            if cfg!(windows) { "pwsh" } else { "sh" },
-        );
-        if cfg!(windows) {
-            builder.args(["-NoProfile", "-Command", command]);
-        } else {
-            builder.args(["-c", command]);
-        }
-        builder
-    };
+    let mut cmd_builder = popup_command_builder(command, default_shell);
     if let Some(dir) = start_dir {
         cmd_builder.cwd(dir);
     } else if let Ok(dir) = std::env::current_dir() {
@@ -984,12 +1199,16 @@ pub fn serialize_floats_json(app: &AppState) -> String {
         let mut cur_hidden = false;
         // The program's default colours, as a tiled pane's leaf carries them.
         let mut default_colours = None;
+        // The program asked for the mouse (a tiled leaf's `wants_mouse`), so
+        // the client hands it a right click instead of pasting.
+        let mut wants_mouse = false;
         if let Ok(parser) = fp.pane.term.lock() {
             let screen = parser.screen();
             let (cr, cc) = screen.cursor_position();
             cur_row = cr;
             cur_col = cc;
             cur_hidden = screen.hide_cursor();
+            wants_mouse = screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None;
             default_colours = crate::layout::default_colours_json(screen.program_default_colours());
             let rows_data = serialize_screen_rows(screen, inner_h, inner_w);
             for (j, row) in rows_data.iter().enumerate() {
@@ -1025,8 +1244,8 @@ pub fn serialize_floats_json(app: &AppState) -> String {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                ",\"cursor_row\":{},\"cursor_col\":{},\"hide_cursor\":{}}}",
-                cur_row, cur_col, cur_hidden
+                ",\"cursor_row\":{},\"cursor_col\":{},\"hide_cursor\":{},\"wants_mouse\":{},\"id\":{}}}",
+                cur_row, cur_col, cur_hidden, wants_mouse, fp.id
             ),
         );
     }
@@ -1169,3 +1388,15 @@ pub fn render_popup_overlay(
 #[cfg(test)]
 #[path = "../tests-rs/test_issue792_popup_style.rs"]
 mod test_issue792_popup_style;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_display_popup_wait.rs"]
+mod test_display_popup_wait;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_display_popup_close.rs"]
+mod test_display_popup_close;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_popup_default_shell.rs"]
+mod test_popup_default_shell;

@@ -1074,8 +1074,23 @@ pub(crate) fn rehome_command(dir: &str, syntax: RehomeSyntax) -> String {
 /// [`rehome_syntax_for_shell`] from the effective `default-shell`); typing the
 /// wrong dialect leaves stray text on screen and the pane in the wrong
 /// directory (#600).
+/// The directory a claimed spare moves to for a requested `-c` directory.
+///
+/// A directory the pane cannot enter (it does not exist, or it is a UNC
+/// path) goes to the home directory, exactly as a cold spawn resolves it
+/// ([`crate::util::usable_start_dir`]) and as tmux does (spawn.c falls back
+/// to $HOME when the chdir fails). The spare used to be sent a `cd` to the
+/// missing directory, which failed, so the pane stayed wherever the pool had
+/// started it: the server's own working directory. `None` (home unusable
+/// too) leaves the spare where it is, as a cold spawn then sets no directory.
+pub(crate) fn rehome_target(dir: &str) -> Option<String> {
+    crate::util::usable_start_dir(dir).map(|p| p.to_string_lossy().into_owned())
+}
+
 pub(crate) fn silent_rehome(pane: &mut Pane, dir: &str, syntax: RehomeSyntax) {
     use std::io::Write as _;
+    let Some(target) = rehome_target(dir) else { return };
+    let dir: &str = &target;
     let cd_cmd = rehome_command(dir, syntax);
     // Remember where the pane was ASKED to be, and where its process actually
     // is right now, which is wherever the pool spawned it, i.e. the server's
@@ -1205,6 +1220,7 @@ pub fn create_window_with_env(pty_system: &dyn portable_pty::PtySystem, app: &mu
     if warm_eligible {
         app.pool_trickle = false;
         app.warm_pane.note_claim(was_ready);
+        raise_spares_if_surging(app);
         if !was_ready {
             crate::warm_trace!(
                 "claim(new-window): NO READY SPARE (depth={} got_warming={}) -- surging",
@@ -1267,6 +1283,7 @@ pub fn create_window_with_env(pty_system: &dyn portable_pty::PtySystem, app: &mu
             let epoch = std::time::Instant::now() - Duration::from_secs(2);
             let configured_shell = if app.default_shell.is_empty() { None } else { Some(app.default_shell.as_str()) };
             let mut pane = Pane { master: wp.master, writer: wp.writer, child: wp.child, term: wp.term, last_rows: rows, last_cols: cols, id: wp.pane_id, title: hostname_cached(), title_locked: false, child_pid: wp.child_pid, data_version: wp.data_version, last_title_check: epoch, last_infer_title: epoch, dead: false, dead_info: None, last_text_input: None, last_special_key: None, vt_bridge_cache: None, vti_mode_cache: None, mouse_input_cache: None, win32_input_latched: false, input_off: false, scroll_fg_cache: None, mouse_proto_owner: None, wheel_auth: None, cursor_shape: wp.cursor_shape, bell_pending: wp.bell_pending, cpr_pending: wp.cpr_pending, color_query_pending: wp.color_query_pending, copy_state: None, live_term: None, pane_style: None, pane_options: Default::default(), squelch_until: None, output_ring: wp.output_ring, spawned_at: Some(std::time::Instant::now()), start_command: String::new(), cwd_hint: None };
+            foreground_shell(app, pane.child_pid);
             // A warm-pool spare is only claimed for a DEFAULT-SHELL pane
             // (`command.is_none()` gates this whole branch), so its
             // `#{pane_start_command}` is the empty string — the wrapper the
@@ -1312,7 +1329,7 @@ pub fn create_window_with_env(pty_system: &dyn portable_pty::PtySystem, app: &mu
     // Expand format variables like #{pane_current_path} at spawn time (#111).
     let expanded_shell = crate::format::expand_format(&app.default_shell, app);
     let mut shell_cmd = if command.is_some() {
-        build_command(command, app.env_shim, app.allow_predictions)
+        build_command_in(command, command_shell_for(&expanded_shell).as_deref(), app.env_shim, app.allow_predictions)
     } else if !expanded_shell.is_empty() {
         build_default_shell(&expanded_shell, app.env_shim, app.allow_predictions)
     } else {
@@ -1420,6 +1437,32 @@ pub fn spawn_warm_pane(pty_system: &dyn portable_pty::PtySystem, app: &mut AppSt
     out
 }
 
+/// A spare handed to a creation is somebody's pane from now on: give its
+/// shell the class every pane of this server has, which is the cold spawn
+/// class unless the server is itself an unclaimed standby.
+/// A surge means the pool's spares are wanted now, not maybe later: put the
+/// ones that booted below normal at the class of the panes they will become.
+fn raise_spares_if_surging(app: &AppState) {
+    if app.is_warm_server() || crate::platform::spare_is_speculative(app.warm_pane.is_surging()) {
+        return;
+    }
+    for wp in app.warm_pane.iter() {
+        if let Some(pid) = wp.child_pid {
+            crate::platform::set_shell_priority(pid, false);
+        }
+    }
+}
+
+fn foreground_shell(app: &AppState, child_pid: Option<u32>) {
+    // A pane of an unclaimed standby stays speculative; the claim raises it.
+    if app.is_warm_server() {
+        return;
+    }
+    if let Some(pid) = child_pid {
+        crate::platform::foreground_shell_tree(pid);
+    }
+}
+
 /// Take one finished refill off the channel and put it in the pool, or drop it.
 ///
 /// Shared by the server loop's drain and by [`await_inflight_spare`], because
@@ -1447,6 +1490,13 @@ pub fn land_spare(app: &mut AppState, slot: Option<crate::types::WarmPane>) {
                 );
             } else {
                 let (id, pid) = (wp.pane_id, wp.child_pid);
+                // Spawned before a surge opened: wanted now, see
+                // `raise_spares_if_surging`.
+                if let Some(p) = pid {
+                    if !app.is_warm_server() && !crate::platform::spare_is_speculative(app.warm_pane.is_surging()) {
+                        crate::platform::set_shell_priority(p, false);
+                    }
+                }
                 app.warm_pane.push(wp);
                 crate::warm_trace!(
                     "pool: spare landed pane={} pid={:?}, depth={} inflight={}",
@@ -1789,6 +1839,10 @@ pub struct WarmSpawnParams {
     /// What the child runs. Always the default shell for a pool spare; a
     /// starting server's first pane can be a command (see `boot_spawn_params`).
     pub boot: BootCommand,
+    /// Nobody is using this shell yet (a pool spare, or the first pane of an
+    /// unclaimed standby), so it boots below normal priority until it is
+    /// handed to a user. See `platform::shell_priority_class`.
+    pub speculative: bool,
 }
 
 /// What a starting server's first window runs, so it can be spawned before the
@@ -1809,7 +1863,9 @@ pub fn warm_spawn_params(app: &mut AppState) -> Option<WarmSpawnParams> {
     if !app.warm_enabled {
         return None;
     }
-    Some(boot_spawn_params(app, BootCommand::DefaultShell))
+    let mut p = boot_spawn_params(app, BootCommand::DefaultShell);
+    p.speculative = crate::platform::spare_is_speculative(app.warm_pane.is_surging());
+    Some(p)
 }
 
 /// The same snapshot for a starting server's first pane, whatever it runs and
@@ -1845,6 +1901,9 @@ pub fn boot_spawn_params(app: &mut AppState, boot: BootCommand) -> WarmSpawnPara
         history_limit: app.history_limit,
         allow_alternate_screen: app.allow_alternate_screen,
         boot,
+        // A starting server's first pane is the session's own window, which
+        // somebody is waiting on, unless the server is a standby.
+        speculative: crate::platform::shell_is_speculative(false, app.is_warm_server()),
     }
 }
 
@@ -1938,6 +1997,9 @@ pub fn adopt_boot_pane(app: &mut AppState, wp: crate::types::WarmPane, boot: &Bo
     let epoch = std::time::Instant::now() - Duration::from_secs(2);
     let pane_id = wp.pane_id;
     let pane = Pane { master: wp.master, writer: wp.writer, child: wp.child, term: wp.term, last_rows: wp.rows, last_cols: wp.cols, id: pane_id, title: hostname_cached(), title_locked: false, child_pid: wp.child_pid, data_version: wp.data_version, last_title_check: epoch, last_infer_title: epoch, dead: false, dead_info: None, last_text_input: None, last_special_key: None, vt_bridge_cache: None, vti_mode_cache: None, mouse_input_cache: None, win32_input_latched: false, input_off: false, scroll_fg_cache: None, mouse_proto_owner: None, wheel_auth: None, cursor_shape: wp.cursor_shape, bell_pending: wp.bell_pending, cpr_pending: wp.cpr_pending, color_query_pending: wp.color_query_pending, copy_state: None, live_term: None, pane_style: None, pane_options: Default::default(), squelch_until: None, output_ring: wp.output_ring, spawned_at: Some(wp.spawned_at), start_command, cwd_hint: None };
+    // Booted below normal if this server was a standby then; a claim that
+    // came first already made it a session, so the pane is the user's now.
+    foreground_shell(app, pane.child_pid);
     app.windows.push(Window { root: Node::Leaf(pane), active_path: vec![], name: win_name, id: app.next_win_id, area: app.client_area, window_size: None, window_options: Default::default(), activity_flag: false, bell_flag: false, silence_flag: false, last_output_time: std::time::Instant::now(), last_seen_version: 0, manual_rename: false, layout_index: 0, pane_mru: vec![pane_id], zoom_saved: None, linked_from: None, floating: Vec::new(), floating_focus: None });
     app.next_win_id += 1;
     app.active_idx = app.windows.len() - 1;
@@ -1957,7 +2019,7 @@ pub fn spawn_warm_pane_from(pty_system: &dyn portable_pty::PtySystem, p: &WarmSp
     let t_openpty = t0.elapsed();
     let mut shell_cmd = match &p.boot {
         BootCommand::Raw(args) => build_raw_command(args),
-        BootCommand::Command(c) => build_command(Some(c.as_str()), p.env_shim, p.allow_predictions),
+        BootCommand::Command(c) => build_command_in(Some(c.as_str()), command_shell_for(&p.expanded_shell).as_deref(), p.env_shim, p.allow_predictions),
         BootCommand::DefaultShell => if !p.expanded_shell.is_empty() {
             build_default_shell(&p.expanded_shell, p.env_shim, p.allow_predictions)
         } else {
@@ -1987,6 +2049,14 @@ pub fn spawn_warm_pane_from(pty_system: &dyn portable_pty::PtySystem, p: &WarmSp
     // becomes a pool member (#686). A `false` answer means the server has begun
     // to die: nothing will ever adopt this child, so kill it here.
     let early_pid = crate::platform::mouse_inject::get_child_pid(&*child);
+    // A shell nobody is using yet boots below the user's own work; it is put
+    // back at the cold spawn class the moment it is handed out
+    // (`foreground_shell`).
+    if p.speculative {
+        if let Some(pid) = early_pid {
+            crate::platform::set_shell_priority(pid, true);
+        }
+    }
     if !crate::warm_pane_sync::inflight::record_pid(p.pane_id, early_pid) {
         if let Some(pid) = early_pid {
             crate::platform::process_kill::kill_pid_tree(pid);
@@ -2031,9 +2101,11 @@ pub fn spawn_warm_pane_from(pty_system: &dyn portable_pty::PtySystem, p: &WarmSp
     // operating system's share of `proc`; see portable_pty::last_spawn_create_us
     // for why a surge has to be judged on what is left.
     crate::warm_trace!(
-        "pool: spawned spare pane={} pid={:?} in {:.1}ms (pty {:.1}ms, proc {:.1}ms, console wait {:.1}ms, in CreateProcessW {:.1}ms)",
+        "pool: spawned spare pane={} pid={:?} env_shim={} boot={} in {:.1}ms (pty {:.1}ms, proc {:.1}ms, console wait {:.1}ms, in CreateProcessW {:.1}ms)",
         pane_id,
         child_pid,
+        p.env_shim,
+        p.boot != BootCommand::DefaultShell,
         t0.elapsed().as_micros() as f64 / 1000.0,
         t_openpty.as_micros() as f64 / 1000.0,
         t_spawn.as_micros() as f64 / 1000.0,
@@ -2343,6 +2415,7 @@ pub fn split_active_placed(app: &mut AppState, kind: LayoutKind, command: Option
     if warm_eligible {
         app.pool_trickle = false;
         app.warm_pane.note_claim(was_ready);
+        raise_spares_if_surging(app);
         if !was_ready {
             crate::warm_trace!(
                 "claim(split): NO READY SPARE (depth={} got_warming={}) -- surging",
@@ -2389,6 +2462,7 @@ pub fn split_active_placed(app: &mut AppState, kind: LayoutKind, command: Option
             let epoch = std::time::Instant::now() - Duration::from_secs(2);
             let new_pane_id = wp.pane_id;
             let mut new_pane = Pane { master: wp.master, writer: wp.writer, child: wp.child, term: wp.term, last_rows: rows, last_cols: cols, id: new_pane_id, title: hostname_cached(), title_locked: false, child_pid: wp.child_pid, data_version: wp.data_version, last_title_check: epoch, last_infer_title: epoch, dead: false, dead_info: None, last_text_input: None, last_special_key: None, vt_bridge_cache: None, vti_mode_cache: None, mouse_input_cache: None, win32_input_latched: false, input_off: false, scroll_fg_cache: None, mouse_proto_owner: None, wheel_auth: None, cursor_shape: wp.cursor_shape, bell_pending: wp.bell_pending, cpr_pending: wp.cpr_pending, color_query_pending: wp.color_query_pending, copy_state: None, live_term: None, pane_style: None, pane_options: Default::default(), squelch_until: None, output_ring: wp.output_ring, spawned_at: Some(std::time::Instant::now()), start_command: String::new(), cwd_hint: None };
+            foreground_shell(app, new_pane.child_pid);
             // Honour `-c <dir>`: silently re-home the transplanted warm shell,
             // in the dialect that shell speaks (#600), unless it was started in
             // that directory (spare_needs_rehome).
@@ -2415,7 +2489,7 @@ pub fn split_active_placed(app: &mut AppState, kind: LayoutKind, command: Option
     // Expand format variables like #{pane_current_path} at spawn time (#111).
     let expanded_shell = crate::format::expand_format(&app.default_shell, app);
     let mut shell_cmd = if command.is_some() {
-        build_command(command, app.env_shim, app.allow_predictions)
+        build_command_in(command, command_shell_for(&expanded_shell).as_deref(), app.env_shim, app.allow_predictions)
     } else if !expanded_shell.is_empty() {
         build_default_shell(&expanded_shell, app.env_shim, app.allow_predictions)
     } else {
@@ -2744,7 +2818,8 @@ pub fn tmux_env_value(control_port: Option<u16>, socket_name: Option<&str>) -> S
 /// TMUX format: /tmp/psmux-{server_pid}/{socket_name},{port},0, or
 /// {-S path},{port},0 for a server started with `-S` (#730)
 /// TMUX_PANE format: %{pane_id}
-/// PSMUX_SESSION: actual session name (for Claude Code / tool detection)
+/// PSMUX_SESSION: actual session name (for Claude Code / tool detection),
+/// also listed in WSLENV so a WSL shell in the pane sees it
 /// The socket_name component encodes the -L namespace for child process resolution.
 pub fn set_tmux_env(builder: &mut CommandBuilder, pane_id: usize, control_port: Option<u16>, socket_name: Option<&str>, session_name: &str, fix_tty: bool, _force_interactive: bool) {
     builder.env("TMUX", tmux_env_value(control_port, socket_name));
@@ -2755,6 +2830,14 @@ pub fn set_tmux_env(builder: &mut CommandBuilder, pane_id: usize, control_port: 
     // real session name.  Tools like Claude Code can use PSMUX_SESSION for explicit
     // psmux detection (e.g. `if (process.env.PSMUX_SESSION) return 'psmux'`).
     builder.env("PSMUX_SESSION", session_name);
+    // WSL hands a Windows variable to a Linux process only when WSLENV names
+    // it, so a `wsl` pane (or `wsl` typed in a pwsh pane) had no PSMUX_SESSION
+    // and a tool there could not tell it was in a psmux pane.  A Windows
+    // program started from that Linux shell already had it (measured: a
+    // `psmux.exe` from there met the nested session guard before this change),
+    // so only the Windows to Linux side was missing.
+    let wslenv = wslenv_with_name(builder.get_env("WSLENV").and_then(|v| v.to_str()), "PSMUX_SESSION");
+    builder.env("WSLENV", wslenv);
     // This child IS a window pane, so it must never inherit the popup marker a
     // server started from inside a popup would still be carrying (#537).
     builder.env_remove(crate::util::POPUP_CHILD_ENV);
@@ -2788,6 +2871,29 @@ pub fn set_tmux_env(builder: &mut CommandBuilder, pane_id: usize, control_port: 
         }
     }
 
+}
+
+/// `existing` (a WSLENV value) with `name` appended unless it already lists it.
+///
+/// WSLENV is a colon separated list of names, each optionally followed by
+/// `/` and flags (`/p`, `/l`, `/u`, `/w`).  A name already listed keeps the
+/// flags it has, since those are the user's choice.  Names are compared
+/// ignoring case, as Windows treats environment names.  Empty entries, such as
+/// the trailing colon Windows Terminal leaves in `WT_SESSION:WT_PROFILE_ID:`,
+/// are kept as they are.
+pub fn wslenv_with_name(existing: Option<&str>, name: &str) -> String {
+    let existing = existing.unwrap_or("");
+    let listed = existing.split(':').any(|entry| {
+        let entry_name = entry.split('/').next().unwrap_or("");
+        entry_name.eq_ignore_ascii_case(name)
+    });
+    if listed {
+        existing.to_string()
+    } else if existing.is_empty() || existing.ends_with(':') {
+        format!("{existing}{name}")
+    } else {
+        format!("{existing}:{name}")
+    }
 }
 
 /// Apply user-defined environment variables (from set-environment -g) to a CommandBuilder.
@@ -3601,7 +3707,7 @@ fn render_launch_for_shell(shell_path: &str, argv: &[String]) -> String {
 /// written in that shell's syntax, with the `env` and `cd` parts applied on
 /// the builder rather than left in the text for the shell to choke on.
 #[cfg(windows)]
-fn build_launch_command(line: &LaunchLine, env_shim: bool, allow_predictions: bool) -> CommandBuilder {
+fn build_launch_command(line: &LaunchLine, shell: Option<&str>, env_shim: bool, allow_predictions: bool) -> CommandBuilder {
     let apply = |builder: &mut CommandBuilder| {
         if let Some(dir) = line.cwd.as_deref() {
             if std::path::Path::new(dir).is_dir() {
@@ -3615,11 +3721,11 @@ fn build_launch_command(line: &LaunchLine, env_shim: bool, allow_predictions: bo
         && launch_argv_is_plain(&line.argv)
         && launch_program_spawnable(&line.argv[0])
     {
-        let mut builder = build_argv_command(&line.argv, env_shim, allow_predictions);
+        let mut builder = build_argv_command_in(&line.argv, shell, env_shim, allow_predictions);
         apply(&mut builder);
         return builder;
     }
-    let shell = cached_shell().map(|s| s.to_string()).unwrap_or_else(|| "pwsh.exe".to_string());
+    let shell = shell.map(|s| s.to_string()).unwrap_or_else(|| "pwsh.exe".to_string());
     let text = render_launch_for_shell(&shell, &line.argv);
     let mut builder = CommandBuilder::new(&shell);
     if let Ok(dir) = std::env::current_dir() { builder.cwd(dir); }
@@ -3790,7 +3896,114 @@ fn bare_program_image(token: &str) -> Option<String> {
     Some(resolved)
 }
 
+/// The `cat` placeholder blocker in PowerShell: drain stdin until EOF, then
+/// sleep forever (#580).
+pub(crate) const POWERSHELL_CAT_BLOCKER: &str =
+    "$__psmux_in=[Console]::In; while($__psmux_in.Read() -ge 0){}; Start-Sleep -Seconds 2147483";
+/// A POSIX shell runs the real `cat`, as tmux does (`$SHELL -c cat`), so the
+/// placeholder echoes and blocks exactly like tmux's. The #580 substitution
+/// exists only for PowerShell's `Get-Content` alias and for CreateProcessW
+/// finding no `cat`; neither applies here. Only when the shell cannot find a
+/// `cat` (a bare MSYS bash without usr\bin on PATH) does it fall back to a
+/// builtin read loop.
+pub(crate) const POSIX_CAT_BLOCKER: &str =
+    "if command -v cat >/dev/null 2>&1; then exec cat; fi; while read -r _psmux_l; do :; done; exec sleep 2147483";
+/// The same for fish, in its own syntax.
+pub(crate) const FISH_CAT_BLOCKER: &str =
+    "if command -q cat; exec cat; end; while read -l _psmux_l; end; exec sleep 2147483";
+
+/// How the `cat` placeholder is started for a given default shell (#1115).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CatBlocker {
+    /// The pane shell is PowerShell: run this script through it as before.
+    PaneShell(&'static str),
+    /// The pane shell is a POSIX style shell: run `<shell> -c <script>`,
+    /// which execs the real `cat` (tmux parity).
+    PosixShell(&'static str),
+    /// cmd.exe or any other shell that cannot express a blocker: start
+    /// PowerShell itself with the PowerShell blocker.
+    PowerShellDirect,
+}
+
+/// Pick the `cat` blocker for the shell `build_command` would use. `None`
+/// is the no shell fallback, which is pwsh.exe.
+pub(crate) fn cat_blocker_for_shell(shell: Option<&str>) -> CatBlocker {
+    let Some(path) = shell else { return CatBlocker::PaneShell(POWERSHELL_CAT_BLOCKER) };
+    // The same classification the shell route below uses for `-c`.
+    let stem = std::path::Path::new(path.trim().trim_matches('"'))
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match stem.as_str() {
+        "pwsh" | "powershell" => CatBlocker::PaneShell(POWERSHELL_CAT_BLOCKER),
+        "fish" => CatBlocker::PosixShell(FISH_CAT_BLOCKER),
+        "bash" | "sh" | "zsh" | "dash" | "ash" | "ksh" | "mksh" => {
+            CatBlocker::PosixShell(POSIX_CAT_BLOCKER)
+        }
+        _ => CatBlocker::PowerShellDirect,
+    }
+}
+
+/// The environment every pane gets, for the blocker builders.
+#[cfg(windows)]
+fn apply_blocker_env(builder: &mut CommandBuilder, cwd: Option<&std::path::Path>) {
+    if let Some(dir) = cwd { builder.cwd(dir); }
+    apply_bare_env_if_set(builder);
+    builder.env("TERM", "xterm-256color");
+    builder.env("COLORTERM", "truecolor");
+    builder.env("PSMUX_SESSION", "1");
+}
+
+/// A PowerShell to run the blocker when the pane shell is not one: pwsh, then
+/// Windows PowerShell (never a Store pwsh where that cannot start).
+#[cfg(windows)]
+fn blocker_powershell() -> String {
+    let store_unusable = store_shell_unusable();
+    for name in ["pwsh", "powershell"] {
+        if let Ok(p) = which::which(name) {
+            let p = p.to_string_lossy().into_owned();
+            if !(is_store_shell_path(&p) && store_unusable) {
+                return p;
+            }
+        }
+    }
+    "powershell.exe".to_string()
+}
+
 pub fn build_command(command: Option<&str>, env_shim: bool, allow_predictions: bool) -> CommandBuilder {
+    build_command_in(command, None, env_shim, allow_predictions)
+}
+
+/// The program a configured `default-shell` names, resolved the way an
+/// interactive default-shell pane resolves it ([`build_default_shell`]), for
+/// running a pane COMMAND through it. tmux runs every command string through
+/// `default-shell -c` (spawn.c); psmux used the SHELL variable for commands
+/// even when default-shell named another shell, so `set -g default-shell cmd`
+/// gave cmd panes but pwsh commands.
+///
+/// `None` when default-shell is unset (empty) or names nothing that exists:
+/// then the command keeps the shell it always had ([`cached_shell`]).
+pub fn command_shell_for(default_shell: &str) -> Option<String> {
+    let value = default_shell.trim();
+    if value.is_empty() { return None; }
+    let (program, _args) = resolve_shell_program(value);
+    let program = remap_git_bash_launcher(program);
+    let resolved = cached_which(&program);
+    if !std::path::Path::new(&resolved).is_file() { return None; }
+    // A Store packaged shell cannot start under SSH or in session 0 (#924);
+    // cached_shell already degrades to classic PowerShell there, so keep that
+    // rather than fail every command spawn.
+    if is_store_shell_path(&resolved) && store_shell_unusable() { return None; }
+    Some(resolved)
+}
+
+/// [`build_command`] with the shell that runs a command string named:
+/// `Some` for a configured default-shell (see [`command_shell_for`]), `None`
+/// for the pane shell psmux has always picked (SHELL, then the
+/// pwsh > powershell > cmd walk).
+pub fn build_command_in(command: Option<&str>, shell: Option<&str>, env_shim: bool, allow_predictions: bool) -> CommandBuilder {
+    let shell: Option<&str> = shell.or_else(|| cached_shell());
     // Capture CWD early — portable_pty on Windows defaults to USERPROFILE
     // (home dir) when no cwd is set on CommandBuilder, so we must set it
     // explicitly to honour the caller's working directory.
@@ -3804,10 +4017,30 @@ pub fn build_command(command: Option<&str>, env_shim: bool, allow_predictions: b
     // and discard stdin until EOF, then sleep forever (a ConPTY pane's stdin
     // never reaches EOF while the pane lives, so this blocks exactly like
     // `cat > /dev/null`). `respawn-pane -k` replaces it just like tmux.
+    //
+    // The blocker has to be written in the language of the shell that runs
+    // it (#1115): with SHELL set to Git Bash or cmd.exe the PowerShell blocker
+    // was a syntax error and the placeholder died before `respawn-pane -k`
+    // could reach it.
     #[cfg(windows)]
     let command: Option<&str> = match command {
         Some(c) if matches!(c.trim(), "cat" | "cat -") => {
-            Some("$__psmux_in=[Console]::In; while($__psmux_in.Read() -ge 0){}; Start-Sleep -Seconds 2147483")
+            match cat_blocker_for_shell(shell) {
+                // Unchanged default route: the pane's PowerShell runs it.
+                CatBlocker::PaneShell(script) => Some(script),
+                CatBlocker::PosixShell(script) => {
+                    let mut builder = CommandBuilder::new(shell.unwrap_or("sh"));
+                    apply_blocker_env(&mut builder, cwd.as_deref());
+                    builder.args(["-c", script]);
+                    return builder;
+                }
+                CatBlocker::PowerShellDirect => {
+                    let mut builder = CommandBuilder::new(blocker_powershell());
+                    apply_blocker_env(&mut builder, cwd.as_deref());
+                    builder.args(["-NoLogo", "-NoProfile", "-Command", POWERSHELL_CAT_BLOCKER]);
+                    return builder;
+                }
+            }
         }
         other => other,
     };
@@ -3815,7 +4048,7 @@ pub fn build_command(command: Option<&str>, env_shim: bool, allow_predictions: b
     // K=V...] prog args`, in the string or the `--` argv form.
     #[cfg(windows)]
     if let Some(line) = command.and_then(parse_launch_line) {
-        return build_launch_command(&line, env_shim, allow_predictions);
+        return build_launch_command(&line, shell, env_shim, allow_predictions);
     }
     // tmux parity (#582): an explicit `-- prog args...` argv with more than
     // one token is exec'd DIRECTLY (tmux spawn.c execvp), never routed
@@ -3875,12 +4108,12 @@ pub fn build_command(command: Option<&str>, env_shim: bool, allow_predictions: b
     #[cfg(windows)]
     if let Some(c) = command {
         if matches!(c.trim(), "cat" | "cat -") {
-            return build_command(Some(c.trim()), env_shim, allow_predictions);
+            return build_command_in(Some(c.trim()), shell, env_shim, allow_predictions);
         }
     }
     #[cfg(windows)]
     if let Some(tokens) = raw_argv {
-        return build_argv_command(&tokens, env_shim, allow_predictions);
+        return build_argv_command_in(&tokens, shell, env_shim, allow_predictions);
     }
     if let Some(cmd) = command {
         // On Windows, detect `/bin/bash -c '...'` wrappers used by tools like
@@ -3962,7 +4195,7 @@ pub fn build_command(command: Option<&str>, env_shim: bool, allow_predictions: b
             }
         }
 
-        let shell = cached_shell().map(|s| s.to_string());
+        let shell = shell.map(|s| s.to_string());
 
         match shell {
             Some(path) => {
@@ -3983,6 +4216,8 @@ pub fn build_command(command: Option<&str>, env_shim: bool, allow_predictions: b
                     builder.args(["-NoLogo", "-Command", &cmd]);
                 } else if matches!(stem.as_str(), "bash" | "sh" | "zsh" | "fish" | "dash" | "ash") {
                     builder.args(["-c", &cmd]);
+                } else if stem == "cmd" {
+                    cmd_line_args(&mut builder, &cmd);
                 } else {
                     builder.args(["/C", &cmd]);
                 }
@@ -4002,7 +4237,7 @@ pub fn build_command(command: Option<&str>, env_shim: bool, allow_predictions: b
             }
         }
     } else {
-        let shell = cached_shell().map(|s| s.to_string());
+        let shell = shell.map(|s| s.to_string());
         // PSReadLine v2.2.6+ enables PredictionSource HistoryAndPlugin by default.
         // Predictions cause display corruption in terminal multiplexers because
         // PSReadLine's VT rendering races with ConPTY output capture.
@@ -4242,6 +4477,22 @@ pub fn build_raw_command(raw_args: &[String]) -> CommandBuilder {
     build_argv_command(raw_args, true, false)
 }
 
+/// Hand a command string to cmd.exe the way cmd reads it: `/S /C "<line>"`
+/// written into the command line verbatim. cmd parses its own command line;
+/// as an ordinary argument the line got CommandLineToArgvW `\"` escapes that
+/// cmd reads literally, so any quote in it broke the command (`type "C:\a b"`
+/// failed with "The filename, directory name, or volume label syntax is
+/// incorrect"). `/S` makes cmd drop exactly the outer pair of quotes, so
+/// what runs is the line as written, `%VAR%` expansion included. A line
+/// without quotes reaches cmd the same as the old `/C "<line>"`.
+#[cfg(windows)]
+pub(crate) fn cmd_line_args(builder: &mut CommandBuilder, line: &str) {
+    // A line break ends a cmd command line.
+    let line = line.replace(['\r', '\n'], " ");
+    builder.args(["/S", "/C"]);
+    builder.raw_arg_tail(format!("\"{line}\""));
+}
+
 /// The variable a batch script's command line rides in to cmd.exe (#794).
 #[cfg(windows)]
 pub const BATCH_LINE_ENV: &str = "PSMUX_BATCH_LINE";
@@ -4263,6 +4514,14 @@ pub const BATCH_LINE_ENV: &str = "PSMUX_BATCH_LINE";
 /// Such a script gets a command line written for cmd (see
 /// [`batch_command_line`]) and cmd.exe is started to run it.
 pub fn build_argv_command(tokens: &[String], env_shim: bool, allow_predictions: bool) -> CommandBuilder {
+    build_argv_command_in(tokens, None, env_shim, allow_predictions)
+}
+
+/// [`build_argv_command`] with the shell a `cat` placeholder is written for
+/// (see [`build_command_in`]); a plain argv never runs through a shell.
+pub fn build_argv_command_in(tokens: &[String], shell: Option<&str>, env_shim: bool, allow_predictions: bool) -> CommandBuilder {
+    #[cfg(not(windows))]
+    let _ = shell;
     // tmux blocker idiom (issue #580): `-- cat` / `-- cat -` is how Claude
     // Code's teammate backend creates its placeholder panes. A literal `cat`
     // fails CreateProcessW, so it gets the stdin-draining blocker that the
@@ -4275,7 +4534,7 @@ pub fn build_argv_command(tokens: &[String], env_shim: bool, allow_predictions: 
             _ => false,
         };
         if blocker {
-            return build_command(Some("cat"), env_shim, allow_predictions);
+            return build_command_in(Some("cat"), shell, env_shim, allow_predictions);
         }
     }
     let cwd = std::env::current_dir().ok();
@@ -4600,6 +4859,25 @@ pub fn xtversion_reply() -> String {
     format!("\x1bP>|{} {}\x1b\\", name.trim(), crate::types::VERSION)
 }
 
+/// The DECRQSS reply for the cursor style: the style the program set with
+/// DECSCUSR, else the `cursor-style` option's, 0 to 6, as tmux picks it
+/// (`input_handle_decrqss`, input.c:2571-2602 at tag 3.8).
+///
+/// The form is the VT510's DECRPSS, `DCS 1 $ r Ps SP q ST`: the setting is
+/// "all the characters in the control function, except the CSI", which for
+/// `CSI 2 SP q` is `2 SP q`. tmux writes `DCS 1 $ r SP q Ps SP q ST`
+/// (input.c:2609), the query's own `SP q` before the number, which a reader
+/// of the standard form, psmux's own `parse_decrqss_cursor_style` among them,
+/// takes for an empty number, so for 0.
+pub(crate) fn cursor_style_reply(style: u8) -> String {
+    let ps = if style == 0 { crate::rendering::configured_cursor_code() } else { style };
+    format!("\x1bP1$r{ps} q\x1b\\")
+}
+
+/// The DECRQSS reply for any other setting, which tmux does not report:
+/// `DCS 0 $ r ST` (input.c:2612-2615 at tag 3.8).
+pub(crate) const UNKNOWN_SETTING_REPLY: &str = "\x1bP0$r\x1b\\";
+
 // ─── Issue #597: DA1, DA2, DSR and DECRQM, answered by psmux like tmux ───
 //
 // The inbox Windows console host answers these four itself and never forwards
@@ -4647,27 +4925,17 @@ pub fn xtversion_reply() -> String {
 /// A device query psmux answers itself when the console host forwards it.
 pub(crate) use vt100::TerminalQuery as DeviceQuery;
 
-/// The pane screen state a DECRQM answer depends on.
+/// What a reply reads from the pane outside its parser: the pane's size, its
+/// default colours, and whether its `SyncGate` holds a synchronized update
+/// open.
 ///
 /// Sampled under the parser lock immediately after the batch carrying the
-/// query has been processed, so `ESC[?1049h ESC[?1049$p` in one write reports
-/// the alternate screen as set rather than as reset.
+/// query has been processed. A DECRQM of any other mode carries its value as
+/// the parser met it (`vt100::TerminalQuery::DecrqmPrivate`), so a mode set
+/// and reset again in the same write is answered as it stood at the query,
+/// as tmux answers it.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DecrqmState {
-    pub alternate_screen: bool,
-    pub application_cursor: bool,
-    pub cursor_visible: bool,
-    pub bracketed_paste: bool,
-    pub mouse_standard: bool,
-    pub mouse_button: bool,
-    pub mouse_all: bool,
-    pub mouse_utf8: bool,
-    pub mouse_sgr: bool,
-    /// Autowrap is off (DECAWM reset). The default, false, is a new screen,
-    /// which wraps.
-    pub autowrap_off: bool,
-    /// Insert mode (IRM) is on.
-    pub insert_mode: bool,
     /// A synchronized update (DECSET 2026) is open in the pane's `SyncGate`.
     pub synchronized_output: bool,
     /// The pane's size in cells, for the XTWINOPS size reports (issue #841).
@@ -4682,17 +4950,6 @@ pub(crate) struct DecrqmState {
 impl DecrqmState {
     fn from_screen(s: &vt100::Screen) -> Self {
         Self {
-            alternate_screen: s.alternate_screen(),
-            application_cursor: s.application_cursor(),
-            cursor_visible: !s.hide_cursor(),
-            bracketed_paste: s.bracketed_paste(),
-            mouse_standard: s.mouse_standard_flag(),
-            mouse_button: s.mouse_button_flag(),
-            mouse_all: s.mouse_all_flag(),
-            mouse_utf8: s.mouse_utf8_flag(),
-            mouse_sgr: s.mouse_sgr_flag(),
-            autowrap_off: !s.autowrap(),
-            insert_mode: s.insert_mode(),
             synchronized_output: false,
             rows: s.size().0,
             cols: s.size().1,
@@ -4702,39 +4959,24 @@ impl DecrqmState {
     }
 }
 
-/// tmux's DECRQM value semantics: 1 set, 2 reset, 0 the terminal does not
-/// recognise the mode, 4 permanently reset (input.c:1650-1721).
-fn decrqm_private_value(mode: u16, st: &DecrqmState) -> u8 {
+/// A private mode's DECRQM value that the parser leaves to psmux.
+///
+/// 2026 (synchronized output) answers like tmux (`MODE_SYNC ? 1 : 2`,
+/// input.c:1710-1712 at tag 3.8). The parser thread holds a pane's output
+/// between `ESC[?2026h` and `ESC[?2026l` (see `SyncGate`), so this is 1 while
+/// an update is open and 2 otherwise. Only a console host that forwards the
+/// query lets psmux answer it: OpenConsole via PSMUX_CONPTY_DIR, and the
+/// Windows 10 inbox host (build 19045). The inbox host on 26200 answers 0
+/// itself and swallows the query.
+///
+/// 12 (the cursor blink), when the program set neither a cursor shape nor a
+/// blink, is the `cursor-style` option's blink, as in tmux (input.c:1666-1680
+/// at tag 3.8): 1 for the blinking styles 1, 3 and 5, else 2.
+fn host_decrqm_value(mode: u16, st: &DecrqmState) -> u8 {
     let onoff = |b: bool| if b { 1u8 } else { 2u8 };
     match mode {
-        1 => onoff(st.application_cursor),          // DECCKM
-        3 => 4,                                     // DECCOLM, permanently reset
-        7 => onoff(!st.autowrap_off),               // DECAWM
-        25 => onoff(st.cursor_visible),             // DECTCEM
-        47 | 1047 | 1049 => onoff(st.alternate_screen),
-        1000 => onoff(st.mouse_standard),
-        1002 => onoff(st.mouse_button),
-        1003 => onoff(st.mouse_all),
-        1005 => onoff(st.mouse_utf8),
-        1006 => onoff(st.mouse_sgr),
-        2004 => onoff(st.bracketed_paste),
-        // 2026 (synchronized output) answers like tmux (input.c, case 2026:
-        // MODE_SYNC ? 1 : 2).  The parser thread holds a pane's output
-        // between `ESC[?2026h` and `ESC[?2026l` (see `SyncGate`), so this is
-        // 1 while an update is open and 2 otherwise.  Only a console host
-        // that forwards the query (OpenConsole via PSMUX_CONPTY_DIR) lets
-        // psmux answer it; the inbox host on 26200 answers 0 itself and
-        // swallows the query.  2031 stays 0.
         2026 => onoff(st.synchronized_output),
-        _ => 0,
-    }
-}
-
-/// DECRQM for an ANSI mode.  Like tmux, only IRM is known (input.c:1638-1649
-/// at tag 3.8); every other mode reports 0, "not recognised".
-fn decrqm_ansi_value(mode: u16, st: &DecrqmState) -> u8 {
-    match mode {
-        4 => if st.insert_mode { 1 } else { 2 },
+        12 => onoff(matches!(crate::rendering::configured_cursor_code(), 1 | 3 | 5)),
         _ => 0,
     }
 }
@@ -4751,12 +4993,10 @@ pub(crate) fn device_reply(q: DeviceQuery, st: &DecrqmState) -> String {
         DeviceQuery::Da1 => "\x1b[?1;2;4c".to_string(),
         DeviceQuery::Da2 => "\x1b[>84;0;0c".to_string(),
         DeviceQuery::DsrStatus => "\x1b[0n".to_string(),
-        DeviceQuery::DecrqmPrivate(m) if m > 0 => {
-            format!("\x1b[?{};{}$y", m, decrqm_private_value(m, st))
+        DeviceQuery::DecrqmPrivate { mode, value } if mode > 0 => {
+            format!("\x1b[?{mode};{}$y", value.unwrap_or_else(|| host_decrqm_value(mode, st)))
         }
-        DeviceQuery::DecrqmAnsi(m) if m > 0 => {
-            format!("\x1b[{};{}$y", m, decrqm_ansi_value(m, st))
-        }
+        DeviceQuery::DecrqmAnsi { mode, value } if mode > 0 => format!("\x1b[{mode};{value}$y"),
         DeviceQuery::WindowReport(op) => window_report(op, st.rows, st.cols),
         _ => String::new(),
     }
@@ -4949,6 +5189,18 @@ pub(crate) fn pane_replies(
             DeviceQuery::Xtversion => Some(PaneReply {
                 text: xtversion_reply(),
                 fallback: ReplyFallback::Lost("XTVERSION"),
+                console_host: false,
+            }),
+            // A DCS reply written to the pane's input pipe loses its body
+            // (#597), so a failed injection loses it, as XTVERSION's does.
+            DeviceQuery::CursorStyle { style } => Some(PaneReply {
+                text: cursor_style_reply(style),
+                fallback: ReplyFallback::Lost("DECRQSS"),
+                console_host: false,
+            }),
+            DeviceQuery::UnknownSetting => Some(PaneReply {
+                text: UNKNOWN_SETTING_REPLY.to_string(),
+                fallback: ReplyFallback::Lost("DECRQSS"),
                 console_host: false,
             }),
             DeviceQuery::ColourScheme => colour(Some(scheme_reply(colours)), COLOR_QUERY_SCHEME),
@@ -5287,9 +5539,8 @@ pub fn spawn_reader_thread(
         // latency worth having back: a probe is far under ECHO_CHUNK_MAX, so
         // it skips the coalescing wait, and measured from the read the
         // injection was done in 2 to 3 ms here and in the reader thread alike.
-        // Query capture is armed per batch below, not once here: clear-history
-        // swaps a fresh `vt100::Parser` into this same mutex, and a flag set
-        // once would leave the pane unanswered for the rest of its life.
+        // Query capture is armed per batch below, not once here, so a parser
+        // put into this same mutex later is armed too.
         // Issue #685: the palette generation last mirrored into
         // `types::PANE_PALETTES`.  A fresh parser starts at 0 with an empty
         // palette, so a pane id reused by respawn-pane withdraws whatever the
@@ -5418,9 +5669,9 @@ pub fn spawn_reader_thread(
             // when PSMUX_PANE_RAW=1. Off by default, one atomic load when off.
             crate::debug_log::pane_raw(&bytes);
 
-            // Issue #597: sampled inside the parser lock below, so a DECRQM
-            // that shares a write with the DECSET it asks about reports the
-            // post-write value, the way tmux's in-order dispatch does.
+            // Issue #597: the size and the synchronized update, sampled inside
+            // the parser lock below. A DECRQM of any other mode carries the
+            // value the parser met it with.
             let mut decrqm_state: Option<DecrqmState> = None;
             if let Ok(mut parser) = term_reader.lock() {
                 parser.screen_mut().capture_queries(true);
@@ -5533,6 +5784,14 @@ mod tests_issue841_winops_replies;
 #[cfg(test)]
 #[path = "../tests-rs/test_graphics_attribute_replies.rs"]
 mod test_graphics_attribute_replies;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_decrqss_replies.rs"]
+mod test_decrqss_replies;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_decrqm_replies.rs"]
+mod test_decrqm_replies;
 
 #[cfg(test)]
 #[path = "../tests-rs/test_issue399_env_prefix.rs"]
@@ -5789,3 +6048,15 @@ mod test_issue794_argv_metachars;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue924_store_shell_session0.rs"]
 mod test_issue924_store_shell_session0;
+#[cfg(test)]
+#[path = "../tests-rs/test_issue1115_cat_blocker_shell.rs"]
+mod test_issue1115_cat_blocker_shell;
+#[cfg(test)]
+#[path = "../tests-rs/test_default_shell_runs_commands.rs"]
+mod test_default_shell_runs_commands;
+#[cfg(test)]
+#[path = "../tests-rs/test_rehome_missing_dir_home.rs"]
+mod test_rehome_missing_dir_home;
+#[cfg(test)]
+#[path = "../tests-rs/test_wslenv_psmux_session.rs"]
+mod test_wslenv_psmux_session;

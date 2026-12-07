@@ -52,8 +52,13 @@ pub fn find_session(spec: &str, sessions: &[SessionRef<'_>]) -> Option<usize> {
 /// line is never moved for it: switch-client's is the DESTINATION (handled in
 /// the loop, see `switch_client_destination`), detach-client's and the other
 /// client commands' a client, new-session's a group, set-buffer's a client,
-/// and the move/link/join/swap commands may name two sessions at once (still
-/// refused in shared mode).
+/// and move-window, swap-window, swap-pane and link-window may name two
+/// sessions at once: the loop reads both raw ends of their requests
+/// (`server::across`; link-window is still refused). join-pane, move-pane and
+/// break-pane DO run in the session their `-t` names (round 23): their
+/// handler resolves `-t` in the session it runs in and drops a session part,
+/// so only there is it read right; a `-s` in another session is then the
+/// loop's to move.
 const NOT_ROUTED: &[&str] = &[
     "switch-client", "switchc", "detach-client", "detach",
     "new-session", "new", "attach-session", "attach", "a", "at",
@@ -61,8 +66,7 @@ const NOT_ROUTED: &[&str] = &[
     "suspend-client", "suspendc", "show-messages", "showmsgs",
     "display-panes", "displayp", "set-buffer", "setb",
     "link-window", "linkw", "move-window", "movew",
-    "join-pane", "joinp", "move-pane", "movep",
-    "swap-window", "swapw", "swap-pane", "swapp", "break-pane", "breakp",
+    "swap-window", "swapw", "swap-pane", "swapp",
 ];
 
 /// Commands whose `-t` is a SESSION in tmux (CMD_FIND_SESSION), so a bare word
@@ -73,6 +77,9 @@ const SESSION_TARGET: &[&str] = &[
     "kill-session", "kill-ses", "has-session", "has",
     "list-windows", "lsw",
     "set-environment", "setenv", "show-environment", "showenv",
+    // round 22: rename-session -t B, sent to A's listener, renames B, as in
+    // tmux (cmd-rename-session.c reads -t as CMD_FIND_SESSION)
+    "rename-session", "rename",
 ];
 
 /// The `-t` value of one command's words: `-t VALUE` or `-tVALUE`.

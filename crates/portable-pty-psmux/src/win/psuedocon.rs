@@ -127,6 +127,10 @@ pub struct ConPtyApi {
     /// The `PSMUX_CONPTY_DIR` value this process resolved with, whether or
     /// not it loaded.  A warm standby compares it with a claiming client's.
     pub requested_dir: Option<PathBuf>,
+    /// The directory whose conpty.dll this API came from (`None` for
+    /// kernel32): `PSMUX_CONPTY_DIR`'s, or the one the `conpty-host` option
+    /// chose.
+    pub loaded_dir: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for ConPtyApi {
@@ -173,6 +177,7 @@ fn load_conpty_kernel32() -> ConPtyApi {
             _guard: Some(funcs),
             source: ConPtySource::Kernel32,
             requested_dir: None,
+            loaded_dir: None,
         }
     }
 }
@@ -188,10 +193,6 @@ fn wide_nul(s: &std::ffi::OsStr) -> Vec<u16> {
 /// gets used.  Returns a human readable reason on failure; the caller logs it
 /// and falls back to kernel32.
 fn load_conpty_from_dir(dir: &Path) -> Result<ConPtyApi, String> {
-    use winapi::um::libloaderapi::{GetProcAddress, LoadLibraryExW};
-
-    const LOAD_WITH_ALTERED_SEARCH_PATH: DWORD = 0x0000_0008;
-
     if !dir.is_dir() {
         return Err(format!("{} is not a directory", dir.display()));
     }
@@ -202,9 +203,18 @@ fn load_conpty_from_dir(dir: &Path) -> Result<ConPtyApi, String> {
     // LOAD_WITH_ALTERED_SEARCH_PATH requires an absolute path to mean anything.
     let abs = std::fs::canonicalize(&dll)
         .map_err(|e| format!("cannot resolve {}: {}", dll.display(), e))?;
+    load_conpty_module(&abs, dir, LOAD_WITH_ALTERED_SEARCH_PATH)
+}
+
+const LOAD_WITH_ALTERED_SEARCH_PATH: DWORD = 0x0000_0008;
+const LOAD_LIBRARY_SEARCH_SYSTEM32: DWORD = 0x0000_0800;
+
+/// Map the conpty.dll at the absolute path `abs` with `flags` and resolve its
+/// three exports. `dir` is recorded as where it came from.
+fn load_conpty_module(abs: &Path, dir: &Path, flags: DWORD) -> Result<ConPtyApi, String> {
+    use winapi::um::libloaderapi::{GetProcAddress, LoadLibraryExW};
     let wide = wide_nul(abs.as_os_str());
-    let module =
-        unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+    let module = unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), flags) };
     if module.is_null() {
         return Err(format!(
             "LoadLibraryExW({}) failed: {}",
@@ -236,6 +246,7 @@ fn load_conpty_from_dir(dir: &Path) -> Result<ConPtyApi, String> {
             _guard: None,
             source: ConPtySource::Directory,
             requested_dir: None,
+            loaded_dir: Some(dir.to_path_buf()),
         }
     })
 }
@@ -289,9 +300,77 @@ lazy_static! {
     static ref CONPTY: ConPtyApi = load_conpty();
 }
 
-/// Which ConPTY implementation this process ended up with.  Diagnostics only.
+/// The console host the `conpty-host` option chose for this process.  `None`
+/// (the default, and always when the option is `inbox` or `PSMUX_CONPTY_DIR`
+/// is set) leaves every pseudo console on [`CONPTY`], exactly as before the
+/// option existed.
+static OPTION_HOST: std::sync::RwLock<Option<&'static ConPtyApi>> = std::sync::RwLock::new(None);
+
+/// Every conpty.dll the option has loaded, so choosing the same directory
+/// again (a claimed standby rereading its config) reuses the module.  Leaked
+/// on purpose: pseudo consoles hold pointers into them.
+static OPTION_LOADED: Mutex<Vec<&'static ConPtyApi>> = Mutex::new(Vec::new());
+
+/// The implementation new pseudo consoles are created with.
+fn current() -> &'static ConPtyApi {
+    match OPTION_HOST.read().ok().and_then(|g| *g) {
+        Some(api) => api,
+        None => &CONPTY,
+    }
+}
+
+/// Go back to the default host ([`CONPTY`]: kernel32, or `PSMUX_CONPTY_DIR`'s)
+/// for pseudo consoles this process creates from now on.
+pub fn clear_conpty_option() {
+    if let Ok(mut g) = OPTION_HOST.write() {
+        *g = None;
+    }
+}
+
+/// Make `dll` (a conpty.dll, with the OpenConsole.exe beside it) the console
+/// host of every pseudo console this process creates from now on. `dir` is
+/// the folder as the user or the search named it, for diagnostics; `dll` is
+/// the exact file to map, which the caller has verified (version, Microsoft
+/// signature) through a handle it keeps open and locked against writes,
+/// deletes and renames, so this loads the file that was checked.
+///
+/// The load uses `LOAD_LIBRARY_SEARCH_SYSTEM32`: the absolute path names the
+/// module itself, and anything it imports comes from System32 only, never
+/// from the pair's folder, the working directory or PATH (conpty.dll imports
+/// nothing but API sets).
+///
+/// Refused while `PSMUX_CONPTY_DIR` is set, which always wins. Pseudo
+/// consoles created before keep the implementation that created them: each
+/// remembers its own for resize and close.
+pub fn use_conpty_pair(dir: &Path, dll: &Path) -> Result<(), String> {
+    if CONPTY.requested_dir.is_some() {
+        return Err("PSMUX_CONPTY_DIR is set and chooses the console host".into());
+    }
+    let mut loaded = OPTION_LOADED.lock().map_err(|_| "conpty loader lock poisoned".to_string())?;
+    let api: &'static ConPtyApi = match loaded.iter().find(|a| a.loaded_dir.as_deref() == Some(dir)) {
+        Some(a) => a,
+        None => {
+            let a: &'static ConPtyApi = Box::leak(Box::new(load_conpty_module(dll, dir, LOAD_LIBRARY_SEARCH_SYSTEM32)?));
+            log::info!("ConPTY loaded from {} by the conpty-host option", dll.display());
+            loaded.push(a);
+            a
+        }
+    };
+    if let Ok(mut g) = OPTION_HOST.write() {
+        *g = Some(api);
+    }
+    Ok(())
+}
+
+/// Which ConPTY implementation new panes of this process use.  Diagnostics
+/// and input routing.
 pub fn conpty_source() -> ConPtySource {
-    CONPTY.source
+    current().source
+}
+
+/// The directory of the conpty.dll new panes use, `None` for kernel32.
+pub fn conpty_loaded_dir() -> Option<PathBuf> {
+    current().loaded_dir.clone()
 }
 
 /// The `PSMUX_CONPTY_DIR` this process chose its ConPTY with (`None` when it
@@ -303,6 +382,9 @@ pub fn conpty_requested_dir() -> Option<PathBuf> {
 
 pub struct PsuedoCon {
     con: HPCON,
+    /// The implementation that created `con`, which must also resize and
+    /// close it.
+    api: &'static ConPtyApi,
     /// Whether this ConPTY was created with PSEUDOCONSOLE_PASSTHROUGH_MODE.
     /// Used by the retry logic in ConPtySlavePty::spawn_command to decide
     /// whether a fallback without passthrough is worth attempting.
@@ -314,8 +396,22 @@ unsafe impl Sync for PsuedoCon {}
 
 impl Drop for PsuedoCon {
     fn drop(&mut self) {
-        unsafe { (CONPTY.ClosePseudoConsole)(self.con) };
+        unsafe { (self.api.ClosePseudoConsole)(self.con) };
     }
+}
+
+/// Whether this process's pseudo consoles are served by the inbox console host
+/// of Windows 10: kernel32's implementation on a build before 22000.
+fn inbox_host_of_windows_10(api: &ConPtyApi) -> bool {
+    host_needs_input_hold(api.source, os_build_number())
+}
+
+/// The rule behind [`inbox_host_of_windows_10`], apart from the process state
+/// it reads: only kernel32's pseudo console on a known build below 22000.  An
+/// OpenConsole from PSMUX_CONPTY_DIR, Windows 11, and a build that cannot be
+/// read are left as they were.
+fn host_needs_input_hold(source: ConPtySource, build: Option<u32>) -> bool {
+    source == ConPtySource::Kernel32 && build.is_some_and(|b| b < 22000)
 }
 
 /// Returns true if the current Windows build supports ConPTY passthrough mode.
@@ -388,6 +484,7 @@ impl PsuedoCon {
     pub fn new(size: COORD, input: FileDescriptor, output: FileDescriptor) -> Result<Self, Error> {
         let mut con: HPCON = INVALID_HANDLE_VALUE;
         let base_flags = base_flags();
+        let api = current();
 
         // Use PSEUDOCONSOLE_PASSTHROUGH_MODE on Windows 11 22H2+ to relay
         // VT sequences (including DECSCUSR cursor shapes) from child processes
@@ -396,7 +493,7 @@ impl PsuedoCon {
         // only attempt it on known-good builds.
         if supports_passthrough_mode() {
             let result = unsafe {
-                (CONPTY.CreatePseudoConsole)(
+                (api.CreatePseudoConsole)(
                     size,
                     input.as_raw_handle() as _,
                     output.as_raw_handle() as _,
@@ -406,7 +503,7 @@ impl PsuedoCon {
             };
 
             if result == S_OK {
-                return Ok(Self { con, used_passthrough: true });
+                return Ok(Self { con, api, used_passthrough: true });
             }
             // If the API call failed despite being on a supported build,
             // fall through to the standard path.
@@ -414,7 +511,7 @@ impl PsuedoCon {
         }
 
         let result = unsafe {
-            (CONPTY.CreatePseudoConsole)(
+            (api.CreatePseudoConsole)(
                 size,
                 input.as_raw_handle() as _,
                 output.as_raw_handle() as _,
@@ -427,7 +524,7 @@ impl PsuedoCon {
             "failed to create psuedo console: HRESULT {}",
             result
         );
-        Ok(Self { con, used_passthrough: false })
+        Ok(Self { con, api, used_passthrough: false })
     }
 
     /// Create a ConPTY explicitly without passthrough mode, regardless of
@@ -436,9 +533,10 @@ impl PsuedoCon {
     pub fn new_without_passthrough(size: COORD, input: FileDescriptor, output: FileDescriptor) -> Result<Self, Error> {
         let mut con: HPCON = INVALID_HANDLE_VALUE;
         let base_flags = base_flags();
+        let api = current();
 
         let result = unsafe {
-            (CONPTY.CreatePseudoConsole)(
+            (api.CreatePseudoConsole)(
                 size,
                 input.as_raw_handle() as _,
                 output.as_raw_handle() as _,
@@ -451,11 +549,11 @@ impl PsuedoCon {
             "failed to create psuedo console (no passthrough): HRESULT {}",
             result
         );
-        Ok(Self { con, used_passthrough: false })
+        Ok(Self { con, api, used_passthrough: false })
     }
 
     pub fn resize(&self, size: COORD) -> Result<(), Error> {
-        let result = unsafe { (CONPTY.ResizePseudoConsole)(self.con, size) };
+        let result = unsafe { (self.api.ResizePseudoConsole)(self.con, size) };
         ensure!(
             result == S_OK,
             "failed to resize console to {}x{}: HRESULT: {}",
@@ -464,6 +562,80 @@ impl PsuedoCon {
             result
         );
         Ok(())
+    }
+
+    /// The process of the console host that serves this pseudo console.
+    ///
+    /// An HPCON points at `{ hSignal, hPtyReference, hConPtyProcess }`, the
+    /// layout in Windows Terminal's winconpty.h, which kernel32 shares:
+    /// measured on 19045 and 26300 for kernel32, and on 26300 for
+    /// OpenConsole's conpty.dll, the third handle is the conhost (or
+    /// OpenConsole) that CreatePseudoConsole started.  The handle stays the
+    /// HPCON's and is not closed here.  `None` when the third handle does not
+    /// name a console host.
+    pub(crate) fn host_process(&self) -> Option<HANDLE> {
+        if self.con.is_null() || self.con == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let host = unsafe { *(self.con as *const HANDLE).add(2) };
+        if host.is_null() || host == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        if unsafe { winapi::um::winbase::QueryFullProcessImageNameW(host, 0, buf.as_mut_ptr(), &mut len) } == 0 {
+            return None;
+        }
+        let image = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+        (image.ends_with("\\conhost.exe") || image.ends_with("\\openconsole.exe")).then_some(host)
+    }
+
+    /// Hands the console host a handle to the write end of its own input
+    /// pipe, so the host never reads that pipe as broken.
+    ///
+    /// The inbox console host of Windows 10 can deadlock while it shuts down
+    /// (measured on 19045, conhost 10.0.19041.5198; the code is the same in
+    /// the public source of that time, microsoft/terminal v0.7.3451.0).  Once
+    /// both of its pipes are broken, the thread that met the second break
+    /// ends the host (VtIo::_ShutdownIfNeeded, ServiceLocator::RundownAndExit),
+    /// and RundownAndExit first waits for the frame in progress
+    /// (Renderer::TriggerTeardown, WaitForPaintCompletionAndDisable(INFINITE)).
+    /// When that thread is the paint thread, inside the frame whose write has
+    /// just failed, it waits for its own frame, and the signal and I/O threads
+    /// then wait behind it: the host never exits.  The stacks of such a host,
+    /// read with its public symbols, show exactly that.
+    ///
+    /// It takes a program that still writes once the owner is gone, so one
+    /// outside the pane's job, which is what a Store pwsh starts (see
+    /// PaneJob).  `ping -t` there prints its statistics when the host tells it
+    /// to close: a server ended by TerminateProcess left that pane's conhost
+    /// running in 9 of 10 rounds, with no client and no owner.  A program that
+    /// writes nothing on its way out (`waitfor`) left it in 0 of 6, and so did
+    /// `ping -t` under Windows PowerShell and cmd, 0 of 8 each, whose programs
+    /// are in the job and end before they can write.
+    ///
+    /// With its input pipe held open the host is never in that state: a write
+    /// that fails drops the renderer and nothing more, and the host leaves
+    /// through its signal thread when the signal pipe breaks, as it does when
+    /// ClosePseudoConsole closes it or the owner dies, after the same
+    /// CTRL_CLOSE round: 0 of 5 rounds left a conhost, and `ping` ended as
+    /// before.  The handle carries no access and the host never uses it; it
+    /// goes when the host does.
+    pub(crate) fn keep_input_open_in_host(&self, input_write: HANDLE) -> bool {
+        let Some(host) = self.host_process() else { return false };
+        let mut held: HANDLE = ptr::null_mut();
+        unsafe { DuplicateHandle(GetCurrentProcess(), input_write, host, &mut held, 0, 0, 0) != 0 }
+    }
+
+    /// Does [`Self::keep_input_open_in_host`] for a host that needs it.
+    /// `PSMUX_NO_HOST_INPUT_HOLD=1` skips it, for diagnosis.
+    pub(crate) fn keep_input_open_on_windows_10(&self, input_write: HANDLE) {
+        if !inbox_host_of_windows_10(self.api) || std::env::var_os("PSMUX_NO_HOST_INPUT_HOLD").is_some_and(|v| v == "1") {
+            return;
+        }
+        let t = super::spawn_trace::now_us();
+        let ok = self.keep_input_open_in_host(input_write);
+        super::spawn_trace::step(t, || format!("openpty.host_holds_input ok={}", ok));
     }
 
     pub fn spawn_command(&self, cmd: CommandBuilder) -> anyhow::Result<WinChild> {
@@ -676,6 +848,28 @@ mod tests {
         // The other flags are load-bearing and must stay.
         assert_ne!(base_flags() & PSEUDOCONSOLE_RESIZE_QUIRK, 0);
         assert_ne!(base_flags() & PSEUDOCONSOLE_WIN32_INPUT_MODE, 0);
+    }
+
+    /// #1131: the input hold is for the inbox conhost of Windows 10 only.
+    /// Windows 11 builds, OpenConsole and an unreadable build keep the old
+    /// behaviour, so nothing changes for them.
+    #[test]
+    fn input_hold_is_only_for_the_windows_10_inbox_host() {
+        use ConPtySource::*;
+        for (source, build, want) in [
+            (Kernel32, Some(17763), true),  // Windows 10 1809, Server 2019
+            (Kernel32, Some(19045), true),  // Windows 10 22H2
+            (Kernel32, Some(20348), true),  // Server 2022
+            (Kernel32, Some(21999), true),
+            (Kernel32, Some(22000), false), // Windows 11 21H2
+            (Kernel32, Some(22631), false),
+            (Kernel32, Some(26200), false),
+            (Kernel32, None, false),
+            (Directory, Some(19045), false), // OpenConsole on Windows 10
+            (Directory, Some(26200), false),
+        ] {
+            assert_eq!(host_needs_input_hold(source, build), want, "{source:?} build {build:?}");
+        }
     }
 
     /// Unset PSMUX_CONPTY_DIR is the default and must still be kernel32.

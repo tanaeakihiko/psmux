@@ -18,7 +18,7 @@ pub(crate) mod spawn_trace;
 
 /// Which ConPTY implementation this process loaded: the system one, or a
 /// conpty.dll named by `PSMUX_CONPTY_DIR`.  Diagnostics only.
-pub use psuedocon::{conpty_requested_dir, conpty_source, ConPtySource};
+pub use psuedocon::{conpty_loaded_dir, conpty_requested_dir, conpty_source, clear_conpty_option, use_conpty_pair, ConPtySource};
 
 use filedescriptor::OwnedHandle;
 
@@ -52,7 +52,9 @@ pub struct WinChild {
 /// inherited job, so a server wide job let pane processes escape.  Nor is the
 /// conhost put in a job: a conhost the kernel terminates skips the CTRL_CLOSE
 /// round it does when it exits on its own, and a client that ignores console
-/// errors (`ping -t`) then ran on.
+/// errors (`ping -t`) then ran on.  That exit could deadlock on Windows 10
+/// while such a client was still writing, and the conhost then stayed; see
+/// `PsuedoCon::keep_input_open_in_host` for what keeps it from that.
 ///
 /// BREAKAWAY_OK lets a process the pane starts leave on purpose
 /// (CREATE_BREAKAWAY_FROM_JOB): a psmux server started from inside a pane does,
@@ -144,6 +146,28 @@ impl PaneJob {
     /// job list attribute).
     pub(crate) fn assign(&self, process: winapi::um::winnt::HANDLE) -> bool {
         unsafe { AssignProcessToJobObject(self.handle(), process) != 0 }
+    }
+
+    /// Clears KILL_ON_JOB_CLOSE, so closing the handle no longer ends what is
+    /// still in the job.
+    fn release(&self) -> bool {
+        set_job_limits(self.handle(), winapi::um::winnt::JOB_OBJECT_LIMIT_BREAKAWAY_OK)
+    }
+}
+
+/// Lets what a pane started outlive the pane: its job stops being armed, so
+/// dropping the pane no longer ends the processes left in it.  For a pane
+/// whose shell exited on its own under `@kill-descendants off`, where a
+/// deliberately backgrounded program (Start-Process) is meant to keep running,
+/// as a background job does when its shell exits under tmux.  Without this the
+/// armed job ended it anyway whenever the pane shell's children stayed in the
+/// job, which is every unpackaged shell (Windows PowerShell, an MSI or zip
+/// pwsh, cmd); only a Store pwsh's children happened to escape it.
+/// Returns false when the child has no job (or is not a pane child).
+pub fn release_pane_job(child: &mut dyn Child) -> bool {
+    match child.downcast_mut::<WinChild>() {
+        Some(c) => c.job.as_ref().is_some_and(|j| j.release()),
+        None => false,
     }
 }
 

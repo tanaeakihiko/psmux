@@ -335,6 +335,10 @@ pub static OPTION_CATALOG: &[OptionDef] = &[
     // empty by default: element N is the byte sequence of the key UserN.
     OptionDef { name: "user-keys", scope: Server, option_type: OptionType::String, default: "", description: "Array of key sequences the outer terminal sends: user-keys[N] makes its sequence the key UserN for bind-key (comma separated, or one element with user-keys[N]); matched on the VT and pipe input routes only" },
     OptionDef { name: "exit-empty", scope: Server, option_type: Boolean, default: "on", description: "Exit server when no sessions remain" },
+    // psmux extension (no tmux equivalent): the console host of the panes.
+    // Read when the server starts and when a standby is claimed (see
+    // crate::conpty_host); `inbox` leaves everything as it always was.
+    OptionDef { name: "conpty-host", scope: Server, option_type: OptionType::String, default: "inbox", description: "Console host for panes: inbox (the system conhost), auto (an installed Microsoft signed OpenConsole 1.22+ pair, e.g. VS Code's) or the absolute path of a directory holding conpty.dll and OpenConsole.exe; read at server start, refused pairs fall back to inbox (see #{conpty_host_reason})" },
     OptionDef { name: "priority", scope: Server, option_type: Choice(Priority), default: "above-normal", description: "Scheduling class for psmux's own server and client processes (normal/above-normal/high). Pane children are never raised" },
     // tmux options-table.c:402 and :411, server scope, defaults `off` and
     // `xterm`. psmux stores and reports them so a program probing
@@ -576,7 +580,7 @@ pub static TMUX_OPTION_NAMES: &[&str] = &[
 
 /// psmux names that are neither in the catalog nor in tmux's table but that a
 /// setter or the config parser handles: `dim-predictions` (an alias of
-/// `prediction-dimming`), `env-shim` (config file) and `session-group`.
+/// `prediction-dimming`), `env-shim` and `session-group`.
 pub static PSMUX_EXTRA_OPTION_NAMES: &[&str] = &["dim-predictions", "env-shim", "session-group"];
 
 /// True for a name `set-option` and `show-options` accept: a `@user` option,

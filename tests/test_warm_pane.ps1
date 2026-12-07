@@ -473,11 +473,26 @@ $testDir = $env:USERPROFILE
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 & $PSMUX new-window -t $session -c $testDir 2>&1 | Out-Null
 $dirResult = Wait-PanePrompt -SessionName $session -TimeoutMs ($PromptTimeoutSec * 1000)
+if ($dirResult.Found) {
+    # The re-home is a cd the server types into the transplanted shell, so the
+    # first prompt can still be the warm pane's own directory; wait for the one
+    # the cd leaves. Wrapped rows are joined, since a long directory wraps the
+    # prompt.
+    $want = "PS " + [regex]::Escape($testDir.TrimEnd('\')) + ">"
+    $swHome = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($swHome.ElapsedMilliseconds -lt ($PromptTimeoutSec * 1000)) {
+        $joined = & $PSMUX capture-pane -t $session -p -J 2>&1 | Out-String
+        if ($joined -match $want) { $dirResult = @{ Found = $true; ElapsedMs = $swHome.ElapsedMilliseconds; Output = $joined }; break }
+        Start-Sleep -Milliseconds 50
+    }
+}
 $sw.Stop()
 if ($dirResult.Found) {
     Write-Metric "  new-window -c (warm re-home)" $sw.ElapsedMilliseconds
     # The shell's prompt should reflect the requested directory (re-home worked).
-    if ($dirResult.Output -match [regex]::Escape($testDir.TrimEnd('\'))) {
+    # Match the prompt itself, not the bare path: the path is also inside the
+    # echoed injected cd, which a first prompt in the start directory shows.
+    if ($dirResult.Output -match $want) {
         Write-Pass "new-window -c re-homed the shell to $testDir ($($sw.ElapsedMilliseconds)ms)"
     } else {
         Write-Fail "new-window -c prompt not at ${testDir}: $($dirResult.Output.Trim())"

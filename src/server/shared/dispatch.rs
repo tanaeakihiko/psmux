@@ -34,6 +34,18 @@ pub(crate) fn dispatch(
     let mut echo_pending_until = lp.echo_pending_until;
     let mut temp_focus_restore = lp.temp_focus_restore.take();
     #[allow(clippy::never_loop)]
+    // copied from run_server (server/mod.rs at 2014b9e8): a source job's
+    // command runs with its file as #{current_file}
+    // (source_job::CURRENT_FILE_PREFIX). The file it replaced is put back
+    // when this request is done, as run_server does before its next one.
+    let mut current_file_restore: Option<String> = None;
+    let req = match req {
+        CtrlReq::InFile(file, inner) => {
+            current_file_restore = Some(crate::config::swap_current_config_file(&file));
+            *inner
+        }
+        other => other,
+    };
     for req in std::iter::once(req) {
         temp_target::restore_temp_focus(app, &mut temp_focus_restore);
         let names_pane = matches!(&req, CtrlReq::Targeted(t, _)
@@ -56,6 +68,16 @@ pub(crate) fn dispatch(
             state_dirty = true;
             continue;
         };
+        // shared (#798 round 22): break-pane, join-pane, move-pane,
+        // move-window and swap-window are served within one session. One
+        // whose -s or -t names another session of this server is stage 2 and
+        // stays refused exactly as before: the status line names it and its
+        // reply channel closes, as the catch all arm below does.
+        if let Some(name) = super::moves::cross_session_name(app, &req) {
+            app.status_message = Some((super::refused::message(name), Instant::now(), None));
+            state_dirty = true;
+            continue;
+        }
         let mutates_state = !matches!(&req,
             CtrlReq::DumpState(..)
             | CtrlReq::SendText(_)
@@ -210,7 +232,7 @@ pub(crate) fn dispatch(
                         let cmdstr = cmd.clone().unwrap_or_default();
                         let sd = start_dir.clone().map(|d| expand_format(&d, &app)).filter(|d| !d.is_empty());
                         let pane_id = app.next_pane_id;
-                        if let Some(mut pane) = crate::popup::create_popup_pane(&cmdstr, sd.as_deref(), inner_h, inner_w, pane_id, &app.session_name, &app.environment, &app.env_scopes.child_removals(&app.environment), app.host_colors.as_ref()) {
+                        if let Some(mut pane) = crate::popup::create_popup_pane(&cmdstr, sd.as_deref(), inner_h, inner_w, pane_id, &app.session_name, &app.environment, &app.env_scopes.child_removals(&app.environment), app.host_colors.as_ref(), &expand_format(&app.default_shell, &app)) {
                             app.next_pane_id += 1;
                             let t = title.clone().unwrap_or_default();
                             if !t.is_empty() { pane.title = t.clone(); pane.title_locked = true; }
@@ -525,6 +547,8 @@ pub(crate) fn dispatch(
                 }
                 // copied from server/mod.rs run_server (line 3715 at 86a78100)
                 CtrlReq::SessionInfoFormat(resp, fmt) => {
+                    // shared: a grouped session's group formats (groups.rs).
+                    let fmt = super::groups::group_fmt(&fmt);
                     let line = crate::format::format_list_sessions(&app, &fmt);
                     let _ = resp.send(format!("{}\n", line));
                 }
@@ -537,10 +561,12 @@ pub(crate) fn dispatch(
                     // Untimed, like tmux's format_expand: every sender is a
                     // shell command or a set-option -F value, where `%` is
                     // not strftime (issue #734 follow up).
+                    let fmt = super::groups::group_fmt(&fmt); // shared: groups.rs
                     let _ = resp.send(crate::format::expand_format_untimed(&fmt, &app));
                 }
                 // copied from server/mod.rs run_server (line 3729 at 86a78100)
                 CtrlReq::ExpandFormatNoTarget(fmt, resp) => {
+                    let fmt = super::groups::group_fmt(&fmt); // shared: groups.rs
                     // Untimed, as tmux's format_single_from_target is.
                     let text = crate::format::with_sessionless(true, || crate::format::expand_format_untimed(&fmt, &app));
                     let _ = resp.send(text);
@@ -874,6 +900,15 @@ pub(crate) fn dispatch(
                                 }
                             }
 
+                            // Issue #1095: the record of a key whose legacy byte
+                            // the host would misread (see server/mod.rs).
+                            #[cfg(windows)]
+                            if matches!(app.mode, Mode::Passthrough)
+                                && crate::input::write_key_record_to_active(&mut app, key)
+                            {
+                                continue;
+                            }
+
                             match key_upper.as_str() {
                                 "ENTER" => send_text_to_active(&mut app, "\r")?,
                                 "TAB" => send_text_to_active(&mut app, "\t")?,
@@ -1014,13 +1049,8 @@ pub(crate) fn dispatch(
                                                     // tmux's control byte.
                                                     send_text_to_active(&mut app, &String::from(ctrl as char))?;
                                                 } else {
-                                                    let vk = crate::platform::mouse_inject::char_to_vk(c);
-                                                    let scan = crate::platform::mouse_inject::vk_to_scan(vk);
-                                                    let u_char = (c.to_ascii_lowercase() as u16) & 0x1F;
-                                                    const LEFT_CTRL_PRESSED: u32 = 0x0008;
-                                                    let seq = crate::input::win32_input_key_seq(
-                                                        vk, scan, u_char, LEFT_CTRL_PRESSED,
-                                                    );
+                                                    let seq = crate::input::ctrl_letter_win32_seq(c)
+                                                        .unwrap_or_else(|| String::from(ctrl as char));
                                                     send_text_to_active(&mut app, &seq)?;
                                                     // Writing this LATCHES the receiving ConPTY into
                                                     // win32 input mode for good: conhost stops
@@ -1376,6 +1406,7 @@ pub(crate) fn dispatch(
                 }
                 // copied from server/mod.rs run_server (line 5769 at 86a78100)
                 CtrlReq::DisplayMessage(resp, fmt, target_pane_idx, set_status_bar, duration_ms, client_sel, flags) => {
+                    let fmt = if flags.literal { fmt } else { super::groups::group_fmt(&fmt) }; // shared: groups.rs
                     // Propagate OSC titles so #{pane_title} reflects latest state
                     helpers::propagate_osc_titles(&mut app);
                     // `-c` picks the client the client_* variables describe. A
@@ -1407,6 +1438,7 @@ pub(crate) fn dispatch(
                 }
                 // copied from server/mod.rs run_server (line 5799 at 86a78100)
                 CtrlReq::DisplayMessageById(resp, fmt, pane_id, set_status_bar, duration_ms, client_sel, flags) => {
+                    let fmt = if flags.literal { fmt } else { super::groups::group_fmt(&fmt) }; // shared: groups.rs
                     // Bare %N pane targeting (#332): resolve the pane ID
                     // globally across all windows and expand the format with
                     // PANE_POS_OVERRIDE pointing at it.
@@ -2586,6 +2618,9 @@ pub(crate) fn dispatch(
                         let old_path = app.windows[app.active_idx].active_path.clone();
                         if pane_is_id {
                             switch_with_copy_save(&mut app, |app| { focus_pane_by_id(app, p); });
+                            // A floating pane comes to the front (cmd-select-pane.c:282,
+                            // window_redraw_active_switch).
+                            crate::tree::raise_floating_by_id(&mut app, p);
                         } else if let Some(pos) = p.checked_sub(app.pane_base_index_of(app.active_idx)) {
                             switch_with_copy_save(&mut app, |app| { focus_pane_by_index(app, pos); });
                         }
@@ -2743,7 +2778,7 @@ pub(crate) fn dispatch(
                         process: None,
                         width: width.min(120),
                         height,
-                        close_on_exit: false,
+                        close: Default::default(),
                         popup_pane: None,
                         scroll_offset: 0,
                     };
@@ -3097,13 +3132,16 @@ pub(crate) fn dispatch(
                     let _ = resp.send(app.paste_get(&name).map(str::to_string));
                 }
                 // copied from server/mod.rs run_server (lines 7346 to 7363 at f6611646)
-                CtrlReq::SelectLayout(layout) => {
+                CtrlReq::SelectLayout(layout, reply) => {
                     unzoom_if_zoomed(&mut app);
-                    apply_layout(&mut app, &layout);
+                    let applied = apply_layout(&mut app, &layout);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(applied.as_ref().err().cloned().unwrap_or_default());
+                    }
                     resize_all_panes(&mut app);
                     meta_dirty = true;
                     state_dirty = true;
-                    hook_event = Some("after-select-layout");
+                    if applied.is_ok() { hook_event = Some("after-select-layout"); }
                 }
                 CtrlReq::NextLayout => {
                     unzoom_if_zoomed(&mut app);
@@ -3373,6 +3411,883 @@ pub(crate) fn dispatch(
                     }
                     let _ = resp.send(output);
                 }
+                // copied from server/mod.rs run_server (lines 8763 to 8806 at a68ea17f).
+                // Control mode on the shared server (#798 stage 3): a control client
+                // of a session is that session's, as in a per session server.
+                CtrlReq::ControlClientResize { client_id, window_id, size } => {
+                    let old_areas: std::collections::HashMap<usize, Rect> = app
+                        .windows
+                        .iter()
+                        .map(|window| (window.id, window.area))
+                        .collect();
+                    if let Some(client) = app.control_clients.get_mut(&client_id) {
+                        if let Some(window_id) = window_id {
+                            if let Some(size) = size {
+                                client.window_sizes.insert(window_id, size);
+                            } else {
+                                client.window_sizes.remove(&window_id);
+                            }
+                        } else {
+                            client.size = size;
+                        }
+                        if size.is_some() {
+                            app.latest_size_client_id = Some(client_id);
+                        }
+                        if window_id.is_none() {
+                            if let Some((width, height)) = size {
+                                app.client_area = Rect::new(0, 0, width, height);
+                                // The client's own size is what `-C WxH` set,
+                                // as tmux's tty_set_size does
+                                // (cmd-refresh-client.c:101), so
+                                // #{client_width} and list-clients follow it.
+                                app.set_control_client_size(client_id, width, height);
+                            }
+                        }
+                        let geometry_changed = crate::resize_window::refresh_dynamic_window_sizes(&mut app);
+                        if geometry_changed {
+                            resize_all_panes(&mut app);
+                        }
+                        state_dirty = true;
+                        meta_dirty = true;
+                        for (idx, window) in app.windows.iter().enumerate().filter(|(_, window)| {
+                            old_areas.get(&window.id).copied() != Some(window.area)
+                        }) {
+                            if let Some(n) = control::layout_change(&app, idx, window.area) {
+                                control::emit_notification(&app, n);
+                            }
+                        }
+                    }
+                }
+                // copied from server/mod.rs run_server (lines 8982 to 9066 at a68ea17f).
+                // The %output of these clients comes from the loop's
+                // flush_control_output, which serves every session at once.
+                CtrlReq::ControlRegister { client_id, echo, notif_tx, pid, output_gate } => {
+                    app.control_clients.insert(client_id, crate::types::ControlClient {
+                        client_id,
+                        cmd_counter: 0,
+                        echo_enabled: echo,
+                        notification_tx: notif_tx,
+                        paused_panes: std::collections::HashSet::new(),
+                        subscriptions: std::collections::HashMap::new(),
+                        subscription_values: std::collections::HashMap::new(),
+                        subscription_last_check: std::collections::HashMap::new(),
+                        output_gate,
+                        size: None,
+                        window_sizes: std::collections::HashMap::new(),
+                    });
+                    // Register control clients with the same idempotent
+                    // counter/registry invariant as normal TUI clients.
+                    app.register_client_with_pid(client_id, true, pid);
+                    // Its %output starts with what the panes write from now.
+                    crate::control::start_consuming_output(&app);
+                    // Real tmux fires server hooks (session-changed, window-add,
+                    // etc.) as side effects of the initial attach-session command.
+                    // iTerm2 depends on %session-changed to enable writes
+                    // (_canWrite = YES) and flush its command queue. Without
+                    // this notification, iTerm2 never sends any commands and
+                    // sits idle forever.
+                    //
+                    // The unsolicited %begin/%end pair (flags=0) is emitted by
+                    // connection.rs right after the DCS opener. That triggers
+                    // tmuxInitialCommandDidCompleteSuccessfully in iTerm2 which
+                    // queues the initialization commands. Then the
+                    // %session-changed notification below enables writes so
+                    // those queued commands actually get sent.
+                    crate::control::emit_initial_state(&app, client_id);
+                }
+                CtrlReq::ControlSubscribe { client_id, name, target, format } => {
+                    if let Some(cc) = app.control_clients.get_mut(&client_id) {
+                        cc.subscriptions.insert(name.clone(), (target, format));
+                        // Clear cached values so the first check always emits
+                        clear_subscription_values(&mut cc.subscription_values, &name);
+                        cc.subscription_last_check.remove(&name);
+                    }
+                }
+                CtrlReq::ControlUnsubscribe { client_id, name } => {
+                    if let Some(cc) = app.control_clients.get_mut(&client_id) {
+                        cc.subscriptions.remove(&name);
+                        clear_subscription_values(&mut cc.subscription_values, &name);
+                        cc.subscription_last_check.remove(&name);
+                    }
+                }
+                CtrlReq::ControlSetPauseAfter { client_id, pause_after_secs } => {
+                    if let Some(cc) = app.control_clients.get_mut(&client_id) {
+                        // tmux only sets or clears the flag: a pane already
+                        // paused stays paused until continue.
+                        cc.output_gate.set_pause_after(
+                            pause_after_secs.map(|s| s.saturating_mul(1000)),
+                        );
+                    }
+                }
+                // The %continue / %pause line goes in the command's reply,
+                // inside its %begin/%end block, as tmux writes it
+                // (control.c control_continue_pane / control_pause_pane).
+                // Sent through the writer instead, it came after the %end,
+                // so a client that paused and resumed at once read the late
+                // %pause as a new pause.
+                CtrlReq::ControlContinuePane { client_id, pane_id, reply } => {
+                    let due = app.control_clients.get_mut(&client_id)
+                        .map_or(false, |cc| cc.output_gate.continue_pane(pane_id));
+                    let _ = reply.send(due);
+                }
+                CtrlReq::ControlPausePane { client_id, pane_id, reply } => {
+                    let due = app.control_clients.get_mut(&client_id)
+                        .map_or(false, |cc| cc.output_gate.pause_pane(pane_id));
+                    let _ = reply.send(due);
+                }
+                CtrlReq::ControlDeregister { client_id } => {
+                    app.control_clients.remove(&client_id);
+                    // Idempotent reap keeps the counter in lock-step with the
+                    // registry even if a control client is deregistered twice.
+                    app.reap_client(client_id);
+                    if crate::resize_window::refresh_dynamic_window_sizes(&mut app) {
+                        resize_all_panes(&mut app);
+                        state_dirty = true;
+                        meta_dirty = true;
+                    }
+                }
+                // copied from run_server (server/mod.rs at 2014b9e8).
+                CtrlReq::ListCommands(args, resp) => {
+                    // An unknown or ambiguous command is the command's error.
+                    let args = crate::list_commands::ListCommandsArgs::parse(&args);
+                    let text = crate::list_commands::render_with_app(&app, &args)
+                        .unwrap_or_else(|e| format!("ERROR: {}", e));
+                    let _ = resp.send(text);
+                }
+                // copied from run_server (server/mod.rs at 2014b9e8, the
+                // SourceFile arm), with the shared changes: the server wide
+                // writes the parse applies go to every session
+                // (`source::finish_source`), the job runs on that thread, and
+                // there is no spare pane pool to reconcile.
+                CtrlReq::SourceFile(path, done) => {
+                    if crate::config::is_startup_config(&app, &path) {
+                        app.defaults_suppressed = false;
+                        app.key_tables.clear();
+                        crate::config::populate_default_bindings(&mut app);
+                    }
+                    let (parsed, writes) = super::source::capturing(|| crate::config::source_runtime(&mut app, &path));
+                    drop(spawn_plugin_scripts(&mut app));
+                    write_config_warnings_log(&app.config_warnings);
+                    resize_all_panes(&mut app);
+                    state_dirty = true;
+                    meta_dirty = true;
+                    let job = match (parsed.lines.is_empty(), app.control_port, app.control_tx.clone()) {
+                        (false, Some(port), Some(job_tx)) => Some((port, app.session_key.clone(), job_tx, parsed.lines)),
+                        _ => None,
+                    };
+                    let started = super::source::finish_source(super::source::Pending {
+                        own: app.session_name.clone(),
+                        writes,
+                        job,
+                        errors: parsed.errors,
+                        done,
+                    });
+                    if started {
+                        app.source_jobs_running += 1;
+                    }
+                }
+                // copied from run_server (the SourceReplay arm), the replayed
+                // line's server wide writes reaching every session first.
+                CtrlReq::SourceReplay(item, resp) => {
+                    let (result, writes) = super::source::capturing(|| crate::config::replay_deferred_line(&mut app, &item));
+                    drop(spawn_plugin_scripts(&mut app));
+                    resize_all_panes(&mut app);
+                    state_dirty = true;
+                    meta_dirty = true;
+                    super::source::finish_replay(&app, writes, result, resp);
+                }
+                // copied from run_server (the SourceJobDone arm).
+                CtrlReq::SourceJobDone { warnings, new_from, outcome, waiter } => {
+                    crate::config::finish_source_job_warnings(&mut app, &warnings, new_from);
+                    write_config_warnings_log(&app.config_warnings);
+                    state_dirty = true;
+                    meta_dirty = true;
+                    if let Some(waiter) = waiter {
+                        let _ = waiter.send(outcome);
+                    }
+                }
+                // copied from run_server (server/mod.rs at 6048ad78, the BreakPaneReq and
+                // JoinPane arms). #798 round 22: break-pane, join-pane and move-pane
+                // within the session; one naming another session never gets here
+                // (`moves::cross_session_name`).
+                CtrlReq::BreakPaneReq { req, print, resp } => {
+                    unzoom_if_zoomed(&mut app);
+                    match crate::window_ops::break_pane(&mut app, &req) {
+                        Ok(broken) => {
+                            crate::resize_window::refresh_dynamic_window_sizes(&mut app);
+                            resize_all_panes(&mut app);
+                            // break-pane puts the pane in a NEW window, which
+                            // tmux links into the session: cmd-break-pane.c:182
+                            // `session_attach`, and session.c:333 fires
+                            // window-linked from there (issue #691).
+                            notify_events.push("window-linked");
+                            hook_event = Some("after-break-pane");
+                            meta_dirty = true;
+                            // -P prints where the pane ended up, expanded
+                            // against the window it landed in, not the active
+                            // one (with -d they are different windows).
+                            let text = match print {
+                                Some(fmt) => crate::format::expand_format_for_window(&fmt, &app, broken.win_pos),
+                                None => String::new(),
+                            };
+                            let _ = broken.pane_id;
+                            let _ = resp.send(Ok(text));
+                        }
+                        Err(e) => {
+                            app.status_message = Some((format!("break-pane: {}", e), std::time::Instant::now(), None));
+                            meta_dirty = true;
+                            let _ = resp.send(Err(e));
+                        }
+                    }
+                }
+                CtrlReq::JoinPane { src_raw, src, dst, horizontal, detach, before, resp, same_window, size } => {
+                    unzoom_if_zoomed(&mut app);
+                    // One implementation with the embedded fallback (#725);
+                    // join_pane_request resolves %id ends and answers the
+                    // refusals the CLI prints at exit 1.
+                    let r = crate::commands::join_pane_request(&mut app, src_raw.as_deref(), &src, &dst, horizontal, detach, before, same_window, size);
+                    match r {
+                        Ok(()) => {
+                            resize_all_panes(&mut app);
+                            hook_event = Some("after-join-pane");
+                        }
+                        Err(ref e) => {
+                            app.status_message = Some((format!("join-pane: {}", e), std::time::Instant::now(), None));
+                        }
+                    }
+                    let _ = resp.send(r);
+                    meta_dirty = true;
+                }
+                // copied from run_server (server/mod.rs at 6048ad78, the MoveWindow and
+                // SwapWindow arms), #798 round 22, within the session as above.
+                CtrlReq::MoveWindow { src, dst, detach, kill, renumber, after, before, resp } => {
+                    // tmux cmd-move-window.c. Both outcomes mark the state
+                    // dirty: an attached client renders its window list from
+                    // the frame the server pushes, and with neither flag set
+                    // the status bar kept the pre-move list until some
+                    // UNRELATED command happened to dirty the state (#601).
+                    let outcome = move_window_request(
+                        &mut app, src.as_deref(), dst.as_deref(),
+                        detach, kill, renumber, after, before);
+                    match outcome {
+                        Ok(()) => {
+                            resize_all_panes(&mut app);
+                            state_dirty = true;
+                            meta_dirty = true;
+                            let _ = resp.send(Ok(()));
+                        }
+                        Err(msg) => {
+                            // Persistent (TUI) clients have no reply stream for
+                            // this path; surface the error in the status bar
+                            // like kill-window does. That message is only ever
+                            // drawn if the frame is pushed, so it needs the
+                            // dirty flag as much as the success path does.
+                            app.status_message = Some((format!("move-window: {}", msg), Instant::now(), None));
+                            state_dirty = true;
+                            let _ = resp.send(Err(msg));
+                        }
+                    }
+                }
+                CtrlReq::SwapWindow { src, dst, detach, resp } => {
+                    // The two windows trade Vec positions while `window_indices`
+                    // stays put, so they exchange display numbers (tmux swap-window
+                    // swaps the two winlinks' window pointers, leaving the indices
+                    // and therefore the current window NUMBER alone).
+                    // #559: a spec that resolves to no window is an error the
+                    // caller must see (tmux: "can't find window: N", exit 1).
+                    let resolved = (|| -> Result<(usize, usize), String> {
+                        // A window of another session lives in another server.
+                        // The resolver drops the session part, so `xa:0` named
+                        // THIS session's window 0: the swap either exited 0 doing
+                        // nothing or swapped two windows of the wrong session.
+                        // Refuse it the way move-window does (#602 follow up).
+                        for spec in [src.as_deref(), Some(dst.as_str())].into_iter().flatten() {
+                            if let Some(s) = crate::commands::foreign_session_in_spec(&app, spec) {
+                                return Err(crate::commands::cross_session_refusal("swap-window", &s));
+                            }
+                        }
+                        let spos = match src.as_deref() {
+                            Some(s) => app.resolve_window_spec(s, false)?.pos()
+                                .ok_or_else(|| format!("can't find window: {}", s))?,
+                            None => app.active_idx,
+                        };
+                        let tpos = app.resolve_window_spec(&dst, false)?.pos()
+                            .ok_or_else(|| format!("can't find window: {}", dst))?;
+                        Ok((spos, tpos))
+                    })();
+                    match resolved {
+                        Err(msg) => {
+                            let shown = if msg.starts_with("swap-window:") { msg.clone() } else { format!("swap-window: {}", msg) };
+                            app.status_message = Some((shown, Instant::now(), None));
+                            state_dirty = true;
+                            let _ = resp.send(Err(msg));
+                        }
+                        Ok((spos, tpos)) => {
+                            if spos != tpos {
+                                app.windows.swap(spos, tpos);
+                                // tmux only re-selects WITH -d, and it selects the
+                                // DESTINATION index (cmd-swap-window.c), which now
+                                // holds the window that used to be the source.
+                                if detach && tpos < app.windows.len() {
+                                    let prev = app.active_idx;
+                                    if prev != tpos {
+                                        app.last_window_idx = prev;
+                                        app.active_idx = tpos;
+                                    }
+                                }
+                                resize_all_panes(&mut app);
+                            }
+                            // The window LIST changed even though no pane
+                            // content did, so the dump-state fast path would
+                            // answer "NC" and the attached client would keep
+                            // rendering the old order (#601).
+                            state_dirty = true;
+                            meta_dirty = true;
+                            // psmux extension, symmetric with after-swap-pane,
+                            // which has fired since long before #691 while
+                            // after-swap-window fired nothing. Upstream tmux
+                            // gives neither command a hook (cmd-swap-window.c
+                            // `.flags = 0`, and no swap-window entry in
+                            // options-table.c's after hook list), so docs must
+                            // call both psmux's own.
+                            hook_event = Some("after-swap-window");
+                            let _ = resp.send(Ok(()));
+                        }
+                    }
+                }
+                // copied from run_server (server/mod.rs at 6048ad78, the three
+                // RenameSession arms). #798 round 22: the registry rename, so
+                // the session's files, its port, `ls` and every name lookup
+                // follow it. What run_server keeps in its own locals (the
+                // single name guard) and what the shared server keeps for each
+                // session (its peer entry: name, base, job identity) are held
+                // by the loop, which moves them after this request
+                // (`lp.renamed`, `server::run_request`). A grouped session keeps
+                // its group's name, as in tmux (session_group is not renamed).
+                CtrlReq::RenameSession(name) if crate::session::reserved_session_name_error(
+                    app.socket_name.as_deref(), &name,
+                ).is_some() => {
+                    // Discussion #844: the new name would read back as a
+                    // session of another namespace. Nothing is renamed.
+                    let msg = crate::session::reserved_session_name_error(app.socket_name.as_deref(), &name).unwrap_or_default();
+                    app.status_message = Some((msg, std::time::Instant::now(), None));
+                    state_dirty = true;
+                }
+                // The base the session gets is always the prefixed name: a new
+                // name `ns__x` under -L ns lands at `ns__ns__x` (discussion
+                // #844), so that is what must be free.
+                CtrlReq::RenameSession(name) if crate::session::rename_blocker(
+                    &app.port_file_base(),
+                    &crate::session::session_name_base(app.socket_name.as_deref(), &name),
+                ).is_some() => {
+                    // tmux: `duplicate session: NAME`, and nothing is renamed.
+                    // Writing our files over a live session's orphaned it
+                    // (issue #774 covers the case-only spelling of this).
+                    app.status_message = Some((format!("duplicate session: {}", name), std::time::Instant::now(), None));
+                    state_dirty = true;
+                }
+                CtrlReq::RenameSession(name) => {
+                    if let Some(cmds) = app.hooks.get("before-rename-session") { let cmds = cmds.clone(); crate::commands::run_hook_commands(&mut app, &cmds); }
+                    let old_path = crate::paths::port_file(&app.port_file_base());
+                    let old_keypath = crate::paths::key_file(&app.port_file_base());
+                    // Compute new port file base with socket_name prefix
+                    let new_base = if let Some(ref sn) = app.socket_name {
+                        format!("{}__{}" , sn, name)
+                    } else {
+                        name.clone()
+                    };
+                    let new_path = crate::paths::port_file(&new_base);
+                    let new_keypath = crate::paths::key_file(&new_base);
+                    if let Some(port) = app.control_port {
+                        let _ = std::fs::remove_file(&old_path);
+                        // Write this server's OWN in-memory key, NOT a copy of the
+                        // old .key file. Under warm-server replenish churn the
+                        // __warm__.key file may have been overwritten by a LATER warm
+                        // server, so copying it would give the renamed/claimed session
+                        // a key that does not match this server (seen as "Invalid
+                        // session key" on a later command). app.session_key is correct.
+                        let _ = std::fs::remove_file(&old_keypath);
+                        let _ = std::fs::write(&new_keypath, &app.session_key);
+                        // The activity stamp follows the session across the rename
+                        // (issue #603); it must move BEFORE remove_session_id_file
+                        // drops the old base's stamp with its .sid/.pid.
+                        crate::session::carry_session_activity_file(&app.port_file_base(), &new_base);
+                        // Rename .sid file to match new session name
+                        crate::session::remove_session_id_file(&app.port_file_base());
+                        crate::session::write_session_id_file(&new_base, app.session_id);
+                        // Re-anchor the PID sentinel to the new base (issue #448):
+                        // remove_session_id_file above dropped the old .pid.
+                        crate::session::write_session_pid_file(&new_base, std::process::id());
+                        // The new .port file goes LAST: it is the readiness beacon an
+                        // attaching client polls for, so the .key/.sid/.pid it will
+                        // read next must already exist when it appears (issue #496).
+                        // Entries left under another spelling take this one (#774).
+                        crate::session::heal_registry_spelling(&new_base);
+                        let _ = std::fs::write(&new_path, port.to_string());
+                    }
+                    app.session_name = name;
+                    // shared: the loop moves the single name guard (#505) and
+                    // the peer entry onto the new name after this request.
+                    lp.renamed = true;
+                    // Update env so run-shell/hooks from this server target the new name
+                    env::set_var("PSMUX_TARGET_SESSION", app.port_file_base());
+                    // The name travels in every frame (`session_name`), and
+                    // nothing else a rename touches moves combined_data_version,
+                    // so without this an idle client was answered "NC" forever
+                    // and its status line kept the old name (#759). Same as
+                    // RenameWindow, which tmux redraws with server_status_*.
+                    meta_dirty = true;
+                    hook_event = Some("after-rename-session");
+                }
+                // copied from server/mod.rs run_server (line 7621 at 6048ad78)
+                CtrlReq::PipePane(cmd, stdin, stdout, toggle, mut reply) => {
+                    // The `-t` target (if any) was temp-focused by the connection
+                    // layer before this request ran, so the active pane here IS the
+                    // requested target pane (issue #440 defect 2). The pipe binds to
+                    // this concrete pane_id and keeps receiving that pane's output
+                    // even after focus moves elsewhere.
+                    let win = &app.windows[app.active_idx];
+                    let pane_id = get_active_pane_id(&win.root, &win.active_path).unwrap_or(0);
+                    service_pipe_panes(&mut app);
+                    let has_existing = app.pipe_panes.iter().any(|p| p.pane_id == pane_id);
+                    let mut outcome = String::new();
+                    // Closing/replacing drops only this pipe's owned handles.
+                    if let Some(idx) = app.pipe_panes.iter().position(|p| p.pane_id == pane_id) {
+                        app.pipe_panes.remove(idx);
+                    }
+                    if !cmd.is_empty() && !(toggle && has_existing) {
+                        // Direct file sink: the canonical tmux logging idiom
+                        // `cat > file` / `cat >> file` cannot work through the
+                        // Windows sink shell — PowerShell's `cat` is the
+                        // Get-Content alias, never reads stdin, and exits at
+                        // once, so the redirect left a 0-byte file with rc 0.
+                        // Service the idiom in-process instead: the reader
+                        // thread tees the pane's raw ConPTY bytes straight
+                        // into the file (byte-faithful, no shell, no child to
+                        // fail silently). Output direction only; `-I` and
+                        // every other command shape keep the shell sink.
+                        let file_sink = if stdout && !stdin {
+                            crate::util::parse_cat_file_sink(&cmd)
+                        } else {
+                            None
+                        };
+                        if let Some((path, append)) = file_sink {
+                            // The open runs on the server's single event loop,
+                            // so it must never be a call that can stall or hit
+                            // a device. A local CreateFile is microseconds;
+                            // UNC/remote-drive resolution against an
+                            // unreachable host blocks for tens of seconds and
+                            // would freeze every pane, and a DOS device name
+                            // opens the DEVICE (`cat > CON` would tee VT bytes
+                            // into the server's own console). All of those are
+                            // refused loudly; a sink command that reads stdin
+                            // runs as a child process and stalls only itself.
+                            // Known residual: a local directory junction that
+                            // resolves to an unreachable target can still
+                            // stall the open.
+                            if let Some(reason) = crate::util::refuse_file_sink_path(&path) {
+                                outcome = format!("ERROR: pipe-pane: {}: {}", reason, path);
+                            } else if file_sink_drive_is_remote(&path) {
+                                outcome = format!(
+                                    "ERROR: pipe-pane: remote drive not supported for the direct file sink (use a sink command that reads stdin): {}",
+                                    path
+                                );
+                            } else {
+                            let mut opts = std::fs::OpenOptions::new();
+                            opts.create(true).write(true);
+                            if append { opts.append(true); } else { opts.truncate(true); }
+                            match opts.open(&path) {
+                                Ok(file) => {
+                                    if let Ok(mut writers) = crate::types::PIPE_WRITERS.lock() {
+                                        let output: crate::pipe_pane::PipeWriter =
+                                            std::sync::Arc::new(std::sync::Mutex::new(Box::new(file)));
+                                        writers.push((pane_id, output.clone()));
+                                        crate::types::PIPE_PANE_COUNT
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        app.pipe_panes.push(PipePaneState {
+                                            pane_id, process: None, input: None,
+                                            pending: None, output: Some(std::sync::Arc::downgrade(&output)),
+                                        });
+                                    } else {
+                                        // Poisoned registry: recording the pane as
+                                        // piped with no writer would be exactly the
+                                        // phantom pipe this change removes.
+                                        outcome =
+                                            "ERROR: pipe-pane: writer registry unavailable".to_string();
+                                    }
+                                }
+                                Err(e) => {
+                                    outcome = format!("ERROR: pipe-pane: can't open {}: {}", path, e);
+                                }
+                            }
+                            }
+                            // The reply channel only reaches the one-shot CLI;
+                            // a pipe-pane issued from a key binding or the
+                            // command prompt discards it, so mirror the
+                            // failure on the status bar (same surface the
+                            // shell-sink spawn failure below uses).
+                            if !outcome.is_empty() {
+                                app.status_message = Some((
+                                    outcome.trim_start_matches("ERROR: ").to_string(),
+                                    std::time::Instant::now(),
+                                    None,
+                                ));
+                            }
+                        } else {
+                        // Start new pipe. Answer "accepted" BEFORE spawning:
+                        // CreateProcess can stall for seconds on a cold
+                        // antivirus scan of the shell image, and holding the
+                        // reply hostage to it turns a successful pipe-pane
+                        // into a client-side timeout error. A spawn failure
+                        // is still not recorded (no phantom pipe) and is
+                        // surfaced on the status bar below.
+                        if let Some(tx) = reply.take() {
+                            let _ = tx.send(String::new());
+                        }
+                        let (shell_prog, shell_args) = crate::commands::resolve_run_shell();
+                        let spawn_result = {
+                            let mut c = std::process::Command::new(&shell_prog);
+                            for a in &shell_args { c.arg(a); }
+                            c.arg(&cmd);
+                            c.stdin(if stdout { std::process::Stdio::piped() } else { std::process::Stdio::null() });
+                            c.stdout(if stdin { std::process::Stdio::piped() } else { std::process::Stdio::null() });
+                            c.stderr(std::process::Stdio::null());
+                            { use crate::platform::HideWindowCommandExt; c.hide_window(); }
+                            c.spawn()
+                        };
+                        match spawn_result {
+                            Ok(mut child) => {
+                                let mut output = None;
+                                if stdout {
+                                    if let Some(handle) = child.stdin.take() {
+                                        let sink: crate::pipe_pane::PipeWriter =
+                                            std::sync::Arc::new(std::sync::Mutex::new(Box::new(handle)));
+                                        if let Ok(mut writers) = crate::types::PIPE_WRITERS.lock() {
+                                            writers.push((pane_id, sink.clone()));
+                                            crate::types::PIPE_PANE_COUNT
+                                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                            output = Some(std::sync::Arc::downgrade(&sink));
+                                        }
+                                    }
+                                }
+                                let input = if stdin { child.stdout.take() } else { None };
+                                app.pipe_panes.push(PipePaneState {
+                                    pane_id, process: Some(child), input,
+                                    pending: None, output,
+                                });
+                            }
+                            Err(e) => {
+                                // A sink that never started must not be recorded:
+                                // the dead entry made a later `-o` toggle OFF a
+                                // nonexistent pipe and hid the failure behind rc 0
+                                // (`spawn().ok()` swallowed the error). The reply
+                                // was already sent, so report where run-shell -b
+                                // reports its spawn failures: the status bar.
+                                app.status_message = Some((
+                                    format!("pipe-pane: can't spawn sink: {}", e),
+                                    std::time::Instant::now(),
+                                    None,
+                                ));
+                            }
+                        }
+                        }
+                    }
+
+                    if let Some(reply) = reply {
+                        let _ = reply.send(outcome);
+                    }
+                }
+                // shared (round 22): run_server's arm (server/mod.rs line 8427
+                // at 6048ad78) on the server's one channel table, which tmux
+                // keeps per server (cmd-wait-for.c), not on this session's.
+                CtrlReq::WaitFor(channel, op, waiter) => {
+                    super::wait_for::apply(channel, op, &waiter);
+                }
+                // copied from server/mod.rs run_server (line 8459 at 6048ad78)
+                CtrlReq::DisplayMenu(menu_def, x, y) => {
+                    let menu = parse_menu_definition(&menu_def, x, y);
+                    if !menu.items.is_empty() {
+                        app.mode = Mode::MenuMode { menu };
+                        state_dirty = true;
+                    }
+                }
+                CtrlReq::DisplayMenuDirect(menu) => {
+                    if !menu.items.is_empty() {
+                        app.mode = Mode::MenuMode { menu };
+                        state_dirty = true;
+                    }
+                }
+                CtrlReq::DisplayPopup(req, reply) => {
+                    // Percentages resolve against the terminal area (#154), -T
+                    // and -d expand as formats (e.g. #{pane_current_path}), and
+                    // the PTY child is sized to the content area of the frame
+                    // it is drawn in (full size with -B, #792). No server chdir:
+                    // the start directory is handed to the shell alone (#630).
+                    // An EMPTY command runs an interactive shell (#351).
+                    let area = (app.last_window_area.width, app.last_window_area.height);
+                    let session_name = app.session_name.clone();
+                    let closing = req.close_existing;
+                    crate::popup::open_display_popup(&mut app, req, area, true, &session_name);
+                    // A command line waits until this popup closes, as tmux's
+                    // does (cmd-display-menu.c:696-703); -C closes and returns.
+                    if let Some(reply) = reply {
+                        if !closing && crate::popup::command_line_waits(&app) {
+                            crate::popup::wait_for_popup(&mut app, reply);
+                        } else {
+                            let _ = reply.send(String::new());
+                        }
+                    }
+                    state_dirty = true;
+                }
+                // copied from server/mod.rs run_server (line 8678 at 6048ad78)
+                CtrlReq::ChooseBuffer(resp) => {
+                    let _ = resp.send(app.paste_listing(true));
+                }
+                // copied from server/mod.rs run_server (line 8855 at 6048ad78)
+                CtrlReq::PopupInput(data) => {
+                    if let Mode::PopupMode { ref mut popup_pane, close, .. } = app.mode {
+                        if let Some(ref mut pty) = popup_pane {
+                            // Escape and C-c close it with no -E, and once its
+                            // command has exited; -k lets any key close it
+                            // then, and q always did (PopupClose).
+                            let child_exited = matches!(pty.child.try_wait(), Ok(Some(_)));
+                            if close.closes_on_key(&data, child_exited) {
+                                app.mode = Mode::Passthrough;
+                            } else if !child_exited {
+                                let _ = pty.writer.write_all(&data);
+                                let _ = pty.writer.flush();
+                            }
+                        } else {
+                            // No PTY means static popup — 'q' closes it
+                            if data == b"q" {
+                                app.mode = Mode::Passthrough;
+                            }
+                        }
+                    }
+                    state_dirty = true;
+                }
+                // copied from server/mod.rs run_server (line 8896 at 6048ad78)
+                CtrlReq::MenuSelect(idx) => {
+                    if let Mode::MenuMode { ref menu } = app.mode {
+                        if let Some(item) = menu.items.get(idx) {
+                            if !item.is_separator && !item.command.is_empty() {
+                                let cmd = item.command.clone();
+                                app.mode = Mode::Passthrough;
+                                // shared: a menu item naming a command the
+                                // shared server does not run says so, as a
+                                // binding for it does (`refused`), instead of
+                                // running it in place past the router.
+                                let aliases = crate::command_alias::read(&lp.aliases);
+                                match super::router::first_unsupported_aliased(&cmd, |n| aliases.get(n)) {
+                                    Some(name) => {
+                                        app.status_message = Some((super::refused::message(&name), Instant::now(), None));
+                                    }
+                                    None => {
+                                        let _ = execute_command_string(&mut app, &cmd);
+                                        // shared: its server wide writes
+                                        // (`set -g`, `bind`, ...) reach every
+                                        // session, as a line's do.
+                                        let writes = super::router::global_writes(&cmd);
+                                        if !writes.is_empty() {
+                                            super::server::spread_writes_then(app.session_name.clone(), writes, || {});
+                                        }
+                                    }
+                                }
+                                state_dirty = true;
+                            }
+                        }
+                    }
+                }
+                CtrlReq::MenuNavigate(delta) => {
+                    if let Mode::MenuMode { ref mut menu } = app.mode {
+                        let len = menu.items.len();
+                        if len > 0 {
+                            if delta > 0 {
+                                // Move down, skipping separators
+                                let mut next = (menu.selected + 1) % len;
+                                let start = next;
+                                while menu.items[next].is_separator {
+                                    next = (next + 1) % len;
+                                    if next == start { break; }
+                                }
+                                menu.selected = next;
+                            } else {
+                                // Move up, skipping separators
+                                let mut next = if menu.selected == 0 { len - 1 } else { menu.selected - 1 };
+                                let start = next;
+                                while menu.items[next].is_separator {
+                                    next = if next == 0 { len - 1 } else { next - 1 };
+                                    if next == start { break; }
+                                }
+                                menu.selected = next;
+                            }
+                            state_dirty = true;
+                        }
+                    }
+                }
+                // A command typed at the prompt that failed: its error goes to
+                // the status line, as tmux's cmdq_error puts it there.
+                // copied from server/mod.rs run_server (line 9082 at 6048ad78)
+                CtrlReq::CustomizeMode => {
+                    let options = crate::server::option_catalog::build_option_list(&app);
+                    app.mode = Mode::CustomizeMode {
+                        options,
+                        selected: 0,
+                        scroll_offset: 0,
+                        editing: false,
+                        edit_buffer: String::new(),
+                        edit_cursor: 0,
+                        filter: String::new(),
+                    };
+                    state_dirty = true;
+                }
+                CtrlReq::CustomizeNavigate(delta) => {
+                    if let Mode::CustomizeMode { ref options, ref mut selected, ref filter, ref mut scroll_offset, editing, .. } = app.mode {
+                        if !editing {
+                            let visible: Vec<usize> = options.iter().enumerate()
+                                .filter(|(_, (name, _, _))| filter.is_empty() || name.contains(filter.as_str()))
+                                .map(|(i, _)| i)
+                                .collect();
+                            if !visible.is_empty() {
+                                let cur_pos = visible.iter().position(|&i| i == *selected).unwrap_or(0);
+                                let new_pos = if delta > 0 {
+                                    (cur_pos + delta as usize).min(visible.len() - 1)
+                                } else {
+                                    cur_pos.saturating_sub((-delta) as usize)
+                                };
+                                *selected = visible[new_pos];
+                                // Update scroll offset to keep selection visible
+                                if new_pos < *scroll_offset {
+                                    *scroll_offset = new_pos;
+                                } else if new_pos >= *scroll_offset + 20 {
+                                    *scroll_offset = new_pos.saturating_sub(19);
+                                }
+                            }
+                            state_dirty = true;
+                        }
+                    }
+                }
+                CtrlReq::CustomizeEdit => {
+                    if let Mode::CustomizeMode { ref options, selected, ref mut editing, ref mut edit_buffer, ref mut edit_cursor, .. } = app.mode {
+                        if !*editing {
+                            if let Some((_, value, _)) = options.get(selected) {
+                                *edit_buffer = value.clone();
+                                *edit_cursor = edit_buffer.len();
+                                *editing = true;
+                                state_dirty = true;
+                            }
+                        }
+                    }
+                }
+                CtrlReq::CustomizeEditUpdate(text) => {
+                    if let Mode::CustomizeMode { editing, ref mut edit_buffer, ref mut edit_cursor, .. } = app.mode {
+                        if editing {
+                            *edit_buffer = text.clone();
+                            *edit_cursor = edit_buffer.len();
+                            state_dirty = true;
+                        }
+                    }
+                }
+                CtrlReq::CustomizeEditConfirm => {
+                    let pending = match &app.mode {
+                        Mode::CustomizeMode {
+                            options,
+                            selected,
+                            editing: true,
+                            edit_buffer,
+                            ..
+                        } => Some((options[*selected].0.clone(), edit_buffer.clone())),
+                        _ => None,
+                    };
+                    if let Some((name, value)) = pending {
+                        match options::apply_set_option(&mut app, &name, &value, true) {
+                            Ok(()) => {
+                                // shared: the option is the server's in tmux
+                                // (customize-mode edits the global options), so
+                                // every other session gets it, and sessions
+                                // made later.
+                                super::server::spread_writes_then(
+                                    app.session_name.clone(),
+                                    vec![super::customize_write(&app, &name, Some(&value))],
+                                    || {},
+                                );
+                                app.user_set_options.insert(name.clone());
+                                if let Mode::CustomizeMode {
+                                    ref mut options,
+                                    selected,
+                                    ref mut editing,
+                                    ..
+                                } = app.mode
+                                {
+                                    options[selected].1 = value;
+                                    *editing = false;
+                                }
+                            }
+                            Err(error) => {
+                                app.status_message = Some((
+                                    format!("set-option: {}", error),
+                                    Instant::now(),
+                                    None,
+                                ));
+                            }
+                        }
+                        state_dirty = true;
+                    }
+                }
+                CtrlReq::CustomizeEditCancel => {
+                    if let Mode::CustomizeMode { ref mut editing, ref mut edit_buffer, .. } = app.mode {
+                        if *editing {
+                            *editing = false;
+                            *edit_buffer = String::new();
+                            state_dirty = true;
+                        }
+                    }
+                }
+                CtrlReq::CustomizeResetDefault => {
+                    let pending = match &app.mode {
+                        Mode::CustomizeMode {
+                            options,
+                            selected,
+                            editing: false,
+                            ..
+                        } => option_catalog::default_for(&options[*selected].0)
+                            .map(|_| options[*selected].0.clone()),
+                        _ => None,
+                    };
+                    if let Some(name) = pending {
+                        options::reset_option_to_default(&mut app, &name);
+                        // shared: as for an edit, every session.
+                        super::server::spread_writes_then(
+                            app.session_name.clone(),
+                            vec![super::customize_write(&app, &name, None)],
+                            || {},
+                        );
+                        let value = options::get_option_value(&app, &name);
+                        if let Mode::CustomizeMode {
+                            ref mut options,
+                            selected,
+                            ..
+                        } = app.mode
+                        {
+                            options[selected].1 = value;
+                        }
+                        state_dirty = true;
+                    }
+                }
+                CtrlReq::CustomizeFilter(text) => {
+                    if let Mode::CustomizeMode { ref mut filter, ref mut selected, ref mut scroll_offset, ref options, .. } = app.mode {
+                        *filter = text;
+                        // Reset selection to first matching option
+                        let first_match = options.iter().enumerate()
+                            .find(|(_, (name, _, _))| filter.is_empty() || name.contains(filter.as_str()))
+                            .map(|(i, _)| i);
+                        if let Some(idx) = first_match {
+                            *selected = idx;
+                        }
+                        *scroll_offset = 0;
+                        state_dirty = true;
+                    }
+                }
                 // shared: everything else step 2 does not handle. A one shot
                 // command for it was refused by the router already, so what
                 // arrives here is an attached client's request (a binding,
@@ -3396,6 +4311,13 @@ pub(crate) fn dispatch(
             let cmds: Vec<String> = app.hooks.get(event).cloned().unwrap_or_default();
             crate::commands::run_hook_commands(&mut app, &cmds);
         }
+        // copied from run_server (server/mod.rs at 6048ad78, the control mode
+        // notification of after-rename-session), #798 round 22: a -CC client
+        // of the renamed session is told its new name.
+        if hook_event == Some("after-rename-session") && !app.control_clients.is_empty() {
+            let name = app.session_name.clone();
+            control::emit_notification(&app, crate::types::ControlNotification::SessionRenamed { name });
+        }
         temp_target::restore_temp_focus(&mut app, &mut temp_focus_restore);
         control::sync_window_changes(&mut app);
         if mutates_state {
@@ -3406,6 +4328,7 @@ pub(crate) fn dispatch(
             state_dirty = true;
         }
     }
+    crate::config::restore_current_config_file(&mut current_file_restore);
     lp.state_dirty = state_dirty;
     lp.meta_dirty = meta_dirty;
     lp.echo_pending_until = echo_pending_until;

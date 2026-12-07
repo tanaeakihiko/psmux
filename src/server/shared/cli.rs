@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use super::registry::{self, Marker};
 use super::router::{self, NewSessionArgs};
 
-const GLOBAL_VALUE_FLAGS: &[&str] = &["-t", "-L", "-f", "-S"];
+const GLOBAL_VALUE_FLAGS: &[&str] = &["-t", "-L", "-f", "-S", "-T"];
 
 fn fail(msg: &str) -> ! {
     let _ = io::stdout().flush();
@@ -241,11 +241,20 @@ fn session_exists(ns: Option<&str>, name: &str) -> bool {
 }
 
 /// Attach to a session the ordinary way and leave with the client's code.
-fn attach(ns: Option<&str>, name: &str) -> ! {
+/// `control` is `-C` or `-CC` for a control mode client (#798 stage 3).
+fn attach(ns: Option<&str>, name: &str, control: Option<&str>) -> ! {
     let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("psmux"));
     let mut cmd = std::process::Command::new(exe);
     if let Some(n) = ns {
         cmd.arg("-L").arg(n);
+    }
+    if let Some(c) = control {
+        cmd.arg(c);
+    }
+    // The client is that process, so it is the one to carry this one's `-T`.
+    let features = crate::terminal_features::client_flag_features();
+    if features.bits() != 0 {
+        cmd.arg("-T").arg(features.to_string());
     }
     cmd.arg("attach-session").arg("-t").arg(name);
     match cmd.status() {
@@ -254,17 +263,11 @@ fn attach(ns: Option<&str>, name: &str) -> ! {
     }
 }
 
-fn new_session(ns: Option<&str>, words: &[String]) -> ! {
+fn new_session(ns: Option<&str>, words: &[String], control: Option<&str>) -> ! {
     let parsed = match parse_new_session(words) {
         Ok(p) => p,
         Err(e) => fail(&format!("psmux: {e}")),
     };
-    if let Some(g) = parsed.group {
-        fail(&format!(
-            "psmux: new-session -t {}: session groups are not supported by the shared server yet (step 2 of #798)",
-            g
-        ));
-    }
     // Refused before the shared server is started for it; the server checks
     // again for a new-session that reaches it another way.
     if let Some(name) = parsed.args.name.as_deref().filter(|n| !n.is_empty()) {
@@ -278,7 +281,7 @@ fn new_session(ns: Option<&str>, words: &[String]) -> ! {
                 if parsed.detached {
                     std::process::exit(0);
                 }
-                attach(ns, name);
+                attach(ns, name, control);
             }
         }
     }
@@ -290,6 +293,10 @@ fn new_session(ns: Option<&str>, words: &[String]) -> ! {
     };
     let mut lines = vec!["new-session".to_string()];
     lines.extend(router::new_session_fields(&args));
+    // `-t`: the session joins a group (#798 stage 3, `groups.rs`).
+    if let Some(ref g) = parsed.group {
+        lines.push(format!("group={}", router::encode_field(g)));
+    }
     lines.push("end".to_string());
     let reply = match control_request(&marker, &lines) {
         Ok(r) => r,
@@ -314,7 +321,7 @@ fn new_session(ns: Option<&str>, words: &[String]) -> ! {
     if parsed.detached {
         std::process::exit(0);
     }
-    attach(ns, &name);
+    attach(ns, &name, control);
 }
 
 /// A `psmux server -s NAME ...` process started while the switch says shared
@@ -386,12 +393,16 @@ pub(super) fn server_start_args(args: &[String]) -> Option<(Option<String>, NewS
 pub(super) fn run(ns: Option<&str>) -> ! {
     let args: Vec<String> = std::env::args().collect();
     let (cmd, rest, control) = split_command(&args);
-    if control {
-        fail("psmux: control mode (-C/-CC) is not supported by the shared server yet (step 2 of #798)");
-    }
+    // Control mode (#798 stage 3): the session is made as for any client,
+    // and then a `-C`/`-CC` client attaches to it, as `psmux -CC attach -t`.
+    let control = control.then(|| control_flag(&args));
     match cmd.as_deref() {
-        None => new_session(ns, &[]),
-        Some("new-session") | Some("new") => new_session(ns, &rest),
+        None => new_session(ns, &[], control),
+        Some("new-session") | Some("new") => new_session(ns, &rest, control),
+        Some(other) if control.is_some() => fail(&format!(
+            "psmux: control mode (-C/-CC) with {}: not supported by the shared server yet (#798)",
+            other
+        )),
         Some("start-server") | Some("start") | Some("warmup") => match ensure_server(ns) {
             Ok(_) => std::process::exit(0),
             Err(e) => fail(&format!("psmux: {e}")),
@@ -401,4 +412,124 @@ pub(super) fn run(ns: Option<&str>) -> ! {
             other
         )),
     }
+}
+
+/// `-CC` when the global flags have it, else `-C` (the last one wins).
+fn control_flag(args: &[String]) -> &'static str {
+    match args.iter().rev().find(|a| *a == "-C" || *a == "-CC").map(String::as_str) {
+        Some("-CC") => "-CC",
+        _ => "-C",
+    }
+}
+
+/// What a `new-session -t GROUP` line run inside the shared server asks for.
+struct GroupedStart {
+    args: NewSessionArgs,
+    group: String,
+    detached: bool,
+}
+
+/// Parse a `new-session` line's words (after the command name) for a start
+/// inside the shared server. None without `-t`; Err for a bad line or a
+/// reserved name.
+fn grouped_start(words: &[String]) -> Option<Result<GroupedStart, String>> {
+    let parsed = match parse_new_session(words) {
+        Ok(p) => p,
+        Err(e) => {
+            return words.iter().any(|w| w.starts_with("-t")).then_some(Err(e));
+        }
+    };
+    let group = parsed.group?;
+    let ns = crate::server::server_namespace();
+    if let Some(name) = parsed.args.name.as_deref().filter(|n| !n.is_empty()) {
+        if let Some(msg) = crate::session::reserved_session_name_error(ns.as_deref(), name) {
+            return Some(Err(msg));
+        }
+    }
+    Some(Ok(GroupedStart { args: parsed.args, group, detached: parsed.detached }))
+}
+
+/// Make a grouped session through the control listener, as the CLI's
+/// `new-session -t` does (`create_grouped_session`); the new session's name.
+/// Only from a thread the loop is not waiting on.
+fn make_grouped(mut start: GroupedStart) -> Result<String, String> {
+    start.args.cwd = std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned());
+    let ns = crate::server::server_namespace();
+    let marker = registry::live_marker(ns.as_deref()).ok_or_else(|| "cannot reach the shared server".to_string())?;
+    let mut lines = vec!["new-session".to_string()];
+    lines.extend(router::new_session_fields(&start.args));
+    lines.push(format!("group={}", router::encode_field(&start.group)));
+    lines.push("end".to_string());
+    let reply = control_request(&marker, &lines)?;
+    Ok(reply
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("session="))
+        .unwrap_or_default()
+        .to_string())
+}
+
+/// `new-session -t GROUP` run by the in server arm (commands.rs): a hook's
+/// line, or any other line the server runs itself. That arm used to skip the
+/// `-t`, making a session in no group. On the loop thread, which cannot wait
+/// on itself, the start is queued for the loop (`queue_grouped_start`), as a
+/// hook's start is; elsewhere it is made through the control listener and,
+/// without `-d`, the client switches to it, as the arm does for a session in
+/// no group. False (the arm goes on) for a line without `-t`.
+pub(super) fn start_grouped_inside(app: &mut crate::types::AppState, parts: &[&str]) -> bool {
+    let words: Vec<String> = parts.iter().skip(1).map(|w| w.trim_matches('"').to_string()).collect();
+    let mut start = match grouped_start(&words) {
+        None => return false,
+        Some(Err(e)) => {
+            app.status_message = Some((e, Instant::now(), None));
+            return true;
+        }
+        Some(Ok(s)) => s,
+    };
+    let area = app.client_area;
+    if start.args.width.is_none() && start.args.height.is_none() && area.width > 1 && area.height > 1 {
+        start.args.width = Some(area.width);
+        start.args.height = Some(area.height);
+    }
+    if super::server::on_loop_thread() {
+        super::server::queue_grouped_start(app.session_id, start.args, start.group);
+        return true;
+    }
+    let detached = start.detached;
+    match make_grouped(start) {
+        Ok(name) => {
+            if !detached && !name.is_empty() {
+                if let Some(port) = app.control_port {
+                    let switch = format!("switch-client -t {}\n", crate::util::quote_arg(&name));
+                    let _ = crate::session::send_control_to_port(port, &switch, &app.session_key);
+                }
+            }
+            app.status_message = Some((format!("created session '{}'", name), Instant::now(), None));
+        }
+        Err(e) => app.status_message = Some((e, Instant::now(), None)),
+    }
+    true
+}
+
+/// `new-session -t GROUP` on a connection of the shared server: a key
+/// binding's or the prompt's line from an attached client, which the
+/// protocol handler (connection.rs) serves on its connection thread. The
+/// handler takes the `-t` off the arguments before its arm runs, so the arm
+/// made a session in no group. `words` are the command's own words as the
+/// handler parsed them (`parsed`, aliases expanded, `-t` still in), so only a
+/// `-t` the line itself carries counts. The session is made through the
+/// control listener; the arm then switches the client unless `-d`. None for
+/// a line without `-t` (the arm goes on as before); Some(Ok((name,
+/// detached))) when made, Some(Err) with the message otherwise.
+pub(super) fn start_grouped_on_connection(words: &[String]) -> Option<Result<(String, bool), String>> {
+    let (name, rest) = words.split_first()?;
+    if !matches!(name.as_str(), "new-session" | "new") {
+        return None;
+    }
+    let start = match grouped_start(rest)? {
+        Ok(s) => s,
+        Err(e) => return Some(Err(e)),
+    };
+    let detached = start.detached;
+    Some(make_grouped(start).map(|name| (name, detached)))
 }

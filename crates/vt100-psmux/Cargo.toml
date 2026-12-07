@@ -173,6 +173,22 @@ path = "tests/alt_screen_cursor.rs"
 name = "scroll_region"
 path = "tests/scroll_region.rs"
 
+[[test]]
+name = "wide_char_halves"
+path = "tests/wide_char_halves.rs"
+
+[[test]]
+name = "insert_characters"
+path = "tests/insert_characters.rs"
+
+[[test]]
+name = "decrqss"
+path = "tests/decrqss.rs"
+
+[[test]]
+name = "decrqm"
+path = "tests/decrqm.rs"
+
 [dependencies.itoa]
 version = "1.0.19"
 
@@ -211,6 +227,10 @@ version = "0.4.4"
 [[test]]
 name = "host_notifications"
 path = "tests/host_notifications.rs"
+
+[[test]]
+name = "sgr_reset_link"
+path = "tests/sgr_reset_link.rs"
 
 [[test]]
 name = "clear_history"

@@ -1609,10 +1609,15 @@ impl Drop for PipePaneState {
     }
 }
 
-/// Wait-for channel state
+/// Wait-for channel state (see server/wait_for.rs).
+#[derive(Default)]
 pub struct WaitChannel {
     pub locked: bool,
-    pub waiters: Vec<mpsc::Sender<()>>,
+    /// A `-S` with nobody waiting, latched for the next wait.
+    pub woken: bool,
+    pub waiters: Vec<std::sync::Arc<crate::server::wait_for::Waiter>>,
+    /// `-L` callers queued behind the lock, first come first served.
+    pub lockers: std::collections::VecDeque<std::sync::Arc<crate::server::wait_for::Waiter>>,
 }
 
 pub enum Mode {
@@ -1635,7 +1640,8 @@ pub enum Mode {
         process: Option<std::process::Child>,
         width: u16,
         height: u16,
-        close_on_exit: bool,
+        /// When the popup closes: `-E`, `-EE`, `-k` and `-K`.
+        close: crate::popup::PopupClose,
         /// Optional: full Pane powering the popup (for interactive programs)
         popup_pane: Option<Pane>,
         /// Scroll offset for static text popups (lines from top)
@@ -1756,6 +1762,8 @@ pub struct CopyModeState {
     /// Mark and last-jump are pane-local like the rest of copy state (#498)
     pub mark: Option<(usize, u16, u16)>,
     pub last_jump: Option<(u8, char)>,
+    /// tmux's `lastcx` and `lastsx` (see `AppState::copy_last_col`).
+    pub last_col: (u16, u16),
     /// `toggle-position` is pane-local too, so a pane parked in copy mode keeps
     /// its own answer while another pane is focused (#704)
     pub hide_position: bool,
@@ -1834,7 +1842,7 @@ pub struct AppState {
     /// Default: off
     pub allow_predictions: bool,
     pub drag: Option<DragState>,
-    /// In-progress mouse drag on a floating pane (move/resize), if any.
+    /// In-progress mouse drag on a floating pane's border (move/resize), if any.
     pub float_drag: Option<FloatDrag>,
     /// Most recently reported client viewport. New dynamic windows inherit it.
     pub client_area: Rect,
@@ -1998,6 +2006,10 @@ pub struct AppState {
     /// Last f/F/t/T jump as (kind, char), so `;` (jump-again) and `,`
     /// (jump-reverse) can repeat it (#498).
     pub copy_last_jump: Option<(u8, char)>,
+    /// tmux's `lastcx` and `lastsx`: the column a vertical move started from
+    /// and the length of the line it was on, so up and down come back to the
+    /// column, and a cursor at the end of its line stays at the end of each.
+    pub copy_last_col: (u16, u16),
     /// Automatic refresh of the copy-mode snapshot from the live pane, tmux's
     /// `refresh-on` / `refresh-off` / `refresh-toggle` (window-copy.c
     /// `refresh_active`). Off by default. The one shot `refresh-from-pane`,
@@ -2103,6 +2115,16 @@ pub struct AppState {
     /// The command lines waiting for their prompt (no `-b`), by request id:
     /// each gets its reply when the prompt closes, as tmux's client waits.
     pub prompt_waiters: Vec<(u64, std::sync::mpsc::Sender<String>)>,
+    /// The command lines waiting for the popup they opened to go away, by
+    /// that popup's serial. Each gets the exit status of the popup's command,
+    /// as tmux's client waits (cmd-display-menu.c returns CMD_RETURN_WAIT and
+    /// popup_free_cb hands the status to the client).
+    pub popup_waiters: Vec<(u64, std::sync::mpsc::Sender<String>)>,
+    /// Counts the display-popup popups opened, so a waiter can tell its own
+    /// popup from one opened over it.
+    pub popup_serial: u64,
+    /// The exit status of the open popup's command, once it has exited.
+    pub popup_exit: Option<u32>,
     pub created_at: jiff::ZonedDateTime,
     pub next_win_id: usize,
     pub next_pane_id: usize,
@@ -3565,6 +3587,7 @@ impl AppState {
             clipboard_paste_pending: None,
             copy_mark: None,
             copy_last_jump: None,
+            copy_last_col: (0, 0),
             copy_refresh_live: false,
             copy_refresh_version: 0,
             copy_prompt_back: 0,
@@ -3605,6 +3628,9 @@ impl AppState {
             prompt_request: None,
             prompt_request_seq: 0,
             prompt_waiters: Vec::new(),
+            popup_waiters: Vec::new(),
+            popup_serial: 0,
+            popup_exit: None,
             created_at: crate::strftime::now(),
             next_win_id: 1,
             next_pane_id: 1,
@@ -3777,21 +3803,16 @@ pub struct DragState {
     pub total_pixels: u16,
 }
 
-/// An in-progress mouse drag on a floating pane (tmux moves/resizes floats by
-/// dragging). Grabbing the body moves it; grabbing the bottom/right edge resizes.
+/// An in-progress mouse drag on a floating pane's border (tmux
+/// `resize-pane -M` on a floating pane): the top edge moves it, the other
+/// edges and the corners resize it, see `floating::drag_step`.
 #[derive(Clone, Copy)]
 pub struct FloatDrag {
-    /// Index into the active window's `floating` vec.
-    pub index: usize,
-    pub mode: FloatDragMode,
-}
-
-#[derive(Clone, Copy)]
-pub enum FloatDragMode {
-    /// Move: the cursor's offset (dx, dy) from the float's top-left at grab time.
-    Move { dx: u16, dy: u16 },
-    /// Resize from the bottom-right corner.
-    Resize,
+    /// The floating pane's id.
+    pub id: usize,
+    /// The pointer's last cell in the window, tmux's `m->lx`, `m->ly`: each
+    /// step decides from it which part of the border is held.
+    pub last: (u16, u16),
 }
 
 #[derive(Clone)]
@@ -4716,7 +4737,10 @@ pub enum CtrlReq {
     /// BEFORE spawning (CreateProcess can stall on a cold AV scan); their
     /// failures are reported on the status bar and never recorded.
     PipePane(String, bool, bool, bool, Option<mpsc::Sender<String>>),
-    SelectLayout(String),
+    /// select-layout: the layout name or string, and where to send why a
+    /// string was refused ("" when it was applied), tmux's
+    /// `<cause>: <layout>` (#1142).
+    SelectLayout(String, Option<mpsc::Sender<String>>),
     NextLayout,
     ListClients(mpsc::Sender<String>),
     /// `list-clients -F <format> [-f <filter>]` (issue #724).
@@ -4735,8 +4759,9 @@ pub enum CtrlReq {
     /// detach-client -a (or no-flag CLI invocation): detach every attached client
     /// of THIS session except the one whose ID is given.  Pass `u64::MAX` from the
     /// CLI one-shot path (no "current" client to exclude).  `kill_parent` honors
-    /// the tmux `-P` flag for force-detached clients.
-    DetachAllOtherClients(u64, bool),
+    /// the tmux `-P` flag for force-detached clients.  The `Option<String>` is
+    /// the client `-t` names, which is kept too (`detach-client -a -t X`).
+    DetachAllOtherClients(u64, Option<String>, bool),
     /// detach-client -s <session> (where session matches THIS server) or
     /// `psmux detach-client` from CLI: detach every attached client of this session.
     /// `kill_parent` honors the tmux `-P` flag.
@@ -4852,12 +4877,14 @@ pub enum CtrlReq {
     /// client's socket — its `-L` namespace, or the default one — and then this
     /// one. `true` is `-a`, the psmux-only sweep of every namespace (#649).
     KillServerScoped(bool),
-    WaitFor(String, WaitForOp),
+    /// A wait-for request and the waiter its connection sleeps on.
+    WaitFor(String, WaitForOp, std::sync::Arc<crate::server::wait_for::Waiter>),
     DisplayMenu(String, Option<i16>, Option<i16>),
     DisplayMenuDirect(Menu),
-    /// Parsed `display-popup` arguments and whether the popup closes when its
-    /// command exits.
-    DisplayPopup(crate::popup::DisplayPopupArgs, bool),
+    /// Parsed `display-popup` arguments, and for a command line, where its
+    /// reply goes: the exit status of the popup's command once the popup has
+    /// closed, or nothing at once when it does not wait.
+    DisplayPopup(crate::popup::DisplayPopupArgs, Option<std::sync::mpsc::Sender<String>>),
     /// `confirm-before`'s flags, the command it guards, and where to say
     /// `ERROR: no current client` when no client is attached to show it.
     ConfirmBefore(crate::confirm::ConfirmSpec, String, Option<mpsc::Sender<String>>),
@@ -5013,8 +5040,7 @@ pub enum CtrlReq {
 pub static PTY_DATA_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The `program-status` option, read by every pane's parser thread before each
-/// batch so panes created later, warm panes, and a parser swapped in by
-/// clear-history all follow the one switch.
+/// batch so panes created later and warm panes all follow the one switch.
 pub static PROGRAM_STATUS_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tests that need `PROGRAM_STATUS_ENABLED` in a given state hold this for
@@ -5791,14 +5817,79 @@ pub fn register_directive_channel(client_id: u64) -> std::sync::mpsc::Receiver<S
 
 /// Send a directive to a specific persistent client. Returns true if sent.
 pub fn send_directive_to_client(client_id: u64, directive: &str) -> bool {
-    if let Ok(channels) = DIRECTIVE_CHANNELS.lock() {
-        for (cid, tx) in channels.iter() {
-            if *cid == client_id {
-                return tx.send(directive.to_string()).is_ok();
-            }
+    let sent = if let Ok(channels) = DIRECTIVE_CHANNELS.lock() {
+        channels
+            .iter()
+            .find(|(cid, _)| *cid == client_id)
+            .map_or(false, |(_, tx)| tx.send(directive.to_string()).is_ok())
+    } else {
+        false
+    };
+    if sent {
+        poke_writer(client_id);
+    }
+    sent
+}
+
+/// Wake a client's writer thread now, so a directive just queued is written
+/// at once rather than on the writer's next 5 ms response poll. A spurious
+/// `Frame` wake only makes the writer look at an empty slot.
+fn poke_writer(client_id: u64) {
+    if let Ok(slots) = FRAME_PUSH_SLOTS.lock() {
+        for r in slots.iter().filter(|r| r.client_id == client_id) {
+            let _ = r.poke.send(WriterWake::Frame);
         }
     }
-    false
+}
+
+/// A directive that ends the client: it exits as soon as it reads one, so the
+/// writer thread closes the connection right after flushing it.
+pub fn is_final_directive(directive: &str) -> bool {
+    matches!(directive, "DETACH" | "DETACH-KILL-PARENT")
+}
+
+/// How long a detached client's writer gets to flush its DETACH before the
+/// stream is shut down regardless (a writer stuck on a slow client).
+pub const DETACH_FLUSH_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Shut a detached client's stream once its writer had the chance to flush
+/// the DETACH queued just before, WITHOUT holding up the caller.
+///
+/// The detach arms of the server loop used to sleep 50 ms on the loop itself
+/// between queueing DETACH and shutting the stream, so a `detach-client`
+/// froze every pane and every other client for that long and took ~80 ms
+/// where any other one shot command takes ~28 (measured in a 4 vCPU guest).
+/// The writer now closes the stream itself right after the DETACH is out
+/// (see `is_final_directive`), and this backstop, on a thread of its own,
+/// covers a writer that cannot.
+pub fn shutdown_client_stream_after_flush(client_id: u64) {
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + DETACH_FLUSH_BUDGET;
+        while std::time::Instant::now() < deadline && directive_channel_open(client_id) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        shutdown_client_stream(client_id);
+    });
+}
+
+/// Whether a client's writer is still running (its directive channel is
+/// removed by the writer's exit guard and by `shutdown_client_stream`).
+fn directive_channel_open(client_id: u64) -> bool {
+    DIRECTIVE_CHANNELS.lock().map_or(false, |v| v.iter().any(|(cid, _)| *cid == client_id))
+}
+
+/// Before the process exits: wait, at most `budget`, for every client writer
+/// to have flushed its DETACH and gone. Returns as soon as none is left, so a
+/// teardown with clients attached no longer pays a fixed 50 ms.
+pub fn wait_client_writers_gone(budget: std::time::Duration) {
+    let deadline = std::time::Instant::now() + budget;
+    while std::time::Instant::now() < deadline {
+        let any = DIRECTIVE_CHANNELS.lock().map_or(false, |v| !v.is_empty());
+        if !any {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 /// Unit tests that capture what a command sends a client, keyed by the test
@@ -5835,19 +5926,21 @@ fn other_threads_capture(client_id: u64) -> bool {
 /// Returns how many clients the directive was queued for, so a teardown can
 /// skip waiting for writers to flush it when nobody is attached.
 pub fn send_directive_to_all_clients(directive: &str) -> usize {
+    let mut told: Vec<u64> = Vec::new();
     if let Ok(channels) = DIRECTIVE_CHANNELS.lock() {
-        let mut sent = 0;
-        for (_cid, tx) in channels.iter() {
+        for (cid, tx) in channels.iter() {
             #[cfg(test)]
-            if other_threads_capture(*_cid) {
+            if other_threads_capture(*cid) {
                 continue;
             }
             let _ = tx.send(directive.to_string());
-            sent += 1;
+            told.push(*cid);
         }
-        return sent;
     }
-    0
+    for cid in &told {
+        poke_writer(*cid);
+    }
+    told.len()
 }
 
 /// Remove a client's directive channel (called on disconnect).
@@ -5900,6 +5993,10 @@ mod tests_issue232_unchanged_frame;
 #[cfg(test)]
 #[path = "../tests-rs/test_client_connection_teardown.rs"]
 mod tests_client_connection_teardown;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_detach_flush_off_loop.rs"]
+mod tests_detach_flush_off_loop;
 
 #[cfg(test)]
 #[path = "../tests-rs/test_issue434_reap_client.rs"]

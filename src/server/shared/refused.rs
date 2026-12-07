@@ -14,31 +14,13 @@ use crate::types::CtrlReq;
 /// would only flash a message the user did not cause.
 pub(crate) fn command_name(req: &CtrlReq) -> Option<&'static str> {
     Some(match req {
-        CtrlReq::BreakPaneReq { .. } => "break-pane",
-        CtrlReq::JoinPane { .. } => "join-pane",
         CtrlReq::NewFloat { .. } => "new-pane",
         CtrlReq::RespawnWindow(..) => "respawn-window",
         CtrlReq::ResizeWindow(..) => "resize-window",
-        CtrlReq::PipePane(..) => "pipe-pane",
-        CtrlReq::MoveWindow { .. } => "move-window",
-        CtrlReq::SwapWindow { .. } => "swap-window",
         CtrlReq::LinkWindowReq { .. } => "link-window",
         CtrlReq::UnlinkWindowReq { .. } => "unlink-window",
         CtrlReq::FindWindow(..) => "find-window",
-        CtrlReq::RenameSession(..) => "rename-session",
         CtrlReq::SetSessionGroup(..) => "new-session -t",
-        CtrlReq::ChooseBuffer(..) => "choose-buffer",
-        CtrlReq::DisplayMenu(..) | CtrlReq::DisplayMenuDirect(..) => "display-menu",
-        CtrlReq::MenuSelect(..) | CtrlReq::MenuNavigate(..) => "display-menu",
-        CtrlReq::DisplayPopup(..) | CtrlReq::PopupInput(..) => "display-popup",
-        CtrlReq::CustomizeMode
-        | CtrlReq::CustomizeNavigate(..)
-        | CtrlReq::CustomizeFilter(..)
-        | CtrlReq::CustomizeEdit
-        | CtrlReq::CustomizeEditCancel
-        | CtrlReq::CustomizeEditConfirm
-        | CtrlReq::CustomizeEditUpdate(..)
-        | CtrlReq::CustomizeResetDefault => "customize-mode",
         CtrlReq::ListClients(..) | CtrlReq::ListClientsFormat(..) => "list-clients",
         CtrlReq::DetachAllClients(..) | CtrlReq::DetachAllOtherClients(..) => "detach-client -a",
         CtrlReq::ForceDetachClient(..) | CtrlReq::ForceDetachClientByTty(..) => "detach-client",
@@ -46,14 +28,11 @@ pub(crate) fn command_name(req: &CtrlReq) -> Option<&'static str> {
         CtrlReq::SuspendClient => "suspend-client",
         CtrlReq::RefreshClient => "refresh-client",
         CtrlReq::SetClientIgnoreSize(..) => "refresh-client -f",
-        CtrlReq::SourceFile(..) => "source-file",
         CtrlReq::ConfigWarnings(..) => "show-messages",
         CtrlReq::ShowWindowOptions(..) => "show-window-options",
-        CtrlReq::ListCommands(..) => "list-commands",
         CtrlReq::ShowPromptHistory(..) => "show-prompt-history",
         CtrlReq::ClearPromptHistory => "clear-prompt-history",
-        CtrlReq::RunCommand(..) => "run-shell",
-        CtrlReq::WaitFor(..) => "wait-for",
+        CtrlReq::RunCommand(..) => "run-command",
         // Not the user's doing: internal or bookkeeping requests.
         CtrlReq::ClaimSession(..)
         | CtrlReq::SourceJobDone { .. }

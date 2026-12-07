@@ -247,7 +247,11 @@ pub struct ImageDescJson {
     pub hid: Vec<u64>,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+// Deserialize is written out below (`LayoutJsonVisitor`): serde's derive for
+// an internally tagged enum buffers the whole node, every row of every pane,
+// into an intermediate tree before it looks at the tag, and parses it a second
+// time from there. The client parses one of these per frame.
+#[derive(Serialize, Clone)]
 #[serde(tag = "type")]
 pub enum LayoutJson {
     #[serde(rename = "split")]
@@ -327,6 +331,170 @@ pub enum LayoutJson {
         #[serde(default, skip_serializing_if = "is_false")]
         clock: bool,
     },
+}
+
+/// The fields of [`LayoutJson::Split`], parsed straight from the wire.
+#[derive(Deserialize)]
+struct SplitWire {
+    kind: String,
+    sizes: Vec<u16>,
+    children: Vec<LayoutJson>,
+}
+
+/// The fields of [`LayoutJson::Leaf`], parsed straight from the wire, with
+/// the same defaults.  `From<LeafWire>` names every field of the variant, so
+/// a field added to the variant and not here does not compile.
+#[derive(Deserialize)]
+struct LeafWire {
+    id: usize,
+    rows: u16,
+    cols: u16,
+    cursor_row: u16,
+    cursor_col: u16,
+    #[serde(default)]
+    alternate_screen: bool,
+    #[serde(default)]
+    wants_mouse: bool,
+    #[serde(default)]
+    hide_cursor: bool,
+    #[serde(default)]
+    cursor_shape: u8,
+    #[serde(default)]
+    cursor_colour: Option<String>,
+    #[serde(default)]
+    default_colours: Option<[Option<String>; 2]>,
+    active: bool,
+    copy_mode: bool,
+    scroll_offset: usize,
+    #[serde(default)]
+    view_offset: usize,
+    sel_start_row: Option<u16>,
+    sel_start_col: Option<u16>,
+    sel_end_row: Option<u16>,
+    sel_end_col: Option<u16>,
+    #[serde(default)]
+    sel_mode: Option<String>,
+    #[serde(default)]
+    copy_cursor_row: Option<u16>,
+    #[serde(default)]
+    copy_cursor_col: Option<u16>,
+    #[serde(default)]
+    content: Vec<Vec<CellJson>>,
+    #[serde(default)]
+    rows_v2: Vec<RowRunsJson>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    copy_hl: Vec<[u16; 4]>,
+    #[serde(default)]
+    images: Vec<ImageDescJson>,
+    #[serde(default)]
+    clock: bool,
+}
+
+impl From<SplitWire> for LayoutJson {
+    fn from(w: SplitWire) -> Self {
+        LayoutJson::Split { kind: w.kind, sizes: w.sizes, children: w.children }
+    }
+}
+
+impl From<LeafWire> for LayoutJson {
+    fn from(w: LeafWire) -> Self {
+        LayoutJson::Leaf {
+            id: w.id,
+            rows: w.rows,
+            cols: w.cols,
+            cursor_row: w.cursor_row,
+            cursor_col: w.cursor_col,
+            alternate_screen: w.alternate_screen,
+            wants_mouse: w.wants_mouse,
+            hide_cursor: w.hide_cursor,
+            cursor_shape: w.cursor_shape,
+            cursor_colour: w.cursor_colour,
+            default_colours: w.default_colours,
+            active: w.active,
+            copy_mode: w.copy_mode,
+            scroll_offset: w.scroll_offset,
+            view_offset: w.view_offset,
+            sel_start_row: w.sel_start_row,
+            sel_start_col: w.sel_start_col,
+            sel_end_row: w.sel_end_row,
+            sel_end_col: w.sel_end_col,
+            sel_mode: w.sel_mode,
+            copy_cursor_row: w.copy_cursor_row,
+            copy_cursor_col: w.copy_cursor_col,
+            content: w.content,
+            rows_v2: w.rows_v2,
+            title: w.title,
+            copy_hl: w.copy_hl,
+            images: w.images,
+            clock: w.clock,
+        }
+    }
+}
+
+/// Reads the `"type"` tag first, as the server writes it (`write_node`) and
+/// as serde writes an internally tagged enum, and then the rest of the object
+/// straight into the variant's fields: one pass over the bytes.  A node whose
+/// tag is not its first key still parses, through a `serde_json::Value`.
+struct LayoutJsonVisitor;
+
+const LAYOUT_JSON_VARIANTS: &[&str] = &["split", "leaf"];
+
+fn layout_from_parts<E: serde::de::Error>(
+    tag: &str,
+    rest: serde_json::Map<String, serde_json::Value>,
+) -> Result<LayoutJson, E> {
+    let v = serde_json::Value::Object(rest);
+    match tag {
+        "leaf" => LeafWire::deserialize(v).map(Into::into).map_err(E::custom),
+        "split" => SplitWire::deserialize(v).map(Into::into).map_err(E::custom),
+        other => Err(E::unknown_variant(other, LAYOUT_JSON_VARIANTS)),
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for LayoutJsonVisitor {
+    type Value = LayoutJson;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a layout node object with a \"type\" of \"split\" or \"leaf\"")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<LayoutJson, A::Error> {
+        use serde::de::Error as _;
+        let first: Option<std::borrow::Cow<'de, str>> = map.next_key()?;
+        match first.as_deref() {
+            Some("type") => {
+                let tag: std::borrow::Cow<'de, str> = map.next_value()?;
+                let rest = serde::de::value::MapAccessDeserializer::new(map);
+                match tag.as_ref() {
+                    "leaf" => LeafWire::deserialize(rest).map(Into::into),
+                    "split" => SplitWire::deserialize(rest).map(Into::into),
+                    other => Err(A::Error::unknown_variant(other, LAYOUT_JSON_VARIANTS)),
+                }
+            }
+            Some(key) => {
+                let mut obj = serde_json::Map::new();
+                obj.insert(key.to_string(), map.next_value::<serde_json::Value>()?);
+                while let Some((k, v)) = map.next_entry::<String, serde_json::Value>()? {
+                    obj.insert(k, v);
+                }
+                let tag = match obj.remove("type") {
+                    Some(serde_json::Value::String(t)) => t,
+                    Some(_) => return Err(A::Error::custom("layout node \"type\" is not a string")),
+                    None => return Err(A::Error::missing_field("type")),
+                };
+                layout_from_parts(&tag, obj)
+            }
+            None => Err(A::Error::missing_field("type")),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LayoutJson {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_map(LayoutJsonVisitor)
+    }
 }
 
 /// Which panes of the window being dumped show a clock (#1058). tmux keeps
@@ -487,14 +655,14 @@ fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::
     }
     let scroll_offset = app.copy_scroll_offset;
     
-    fn build(node: &mut Node, cur_path: &mut Vec<usize>, active_path: &[usize], include_full_content: bool) -> LayoutJson {
+    fn build(node: &mut Node, cur_path: &mut Vec<usize>, active_path: &[usize], include_full_content: bool, readers: bool) -> LayoutJson {
         match node {
             Node::Split { kind, sizes, children } => {
                 let k = match *kind { LayoutKind::Horizontal => "Horizontal".to_string(), LayoutKind::Vertical => "Vertical".to_string() };
                 let mut ch: Vec<LayoutJson> = Vec::new();
                 for (i, c) in children.iter_mut().enumerate() {
                     cur_path.push(i);
-                    ch.push(build(c, cur_path, active_path, include_full_content));
+                    ch.push(build(c, cur_path, active_path, include_full_content, readers));
                     cur_path.pop();
                 }
                 LayoutJson::Split { kind: k, sizes: sizes.clone(), children: ch }
@@ -508,6 +676,9 @@ fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::
                 const FLAG_BLINK: u8 = 32;
                 const FLAG_HIDDEN: u8 = 64;
                 const FLAG_STRIKETHROUGH: u8 = 128;
+                // Below 22523 a record reader wants the mouse too (see
+                // `window_ops::legacy_record_reader`); asked before the lock.
+                let reader_mouse = crate::window_ops::leaf_record_reader(p, readers, *cur_path == active_path);
 
                 // If the pane is squelched (hiding injected commands),
                 // return a blank leaf so the client never sees the flash.
@@ -595,7 +766,7 @@ fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::
                     has_content
                 };
                 let wants_mouse =
-                    screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None;
+                    screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None || reader_mouse;
                 let need_full_content = include_full_content && *cur_path == active_path;
                 let mut lines: Vec<Vec<CellJson>> = if need_full_content {
                     Vec::with_capacity(p.last_rows as usize)
@@ -782,9 +953,10 @@ fn dump_layout_inner(app: &mut AppState, win_id_override: Option<usize>) -> io::
         None => app.active_idx,
     };
     let emacs = app.mode_keys == "emacs";
+    let readers = crate::window_ops::frame_marks_record_readers(app);
     let win = &mut app.windows[win_idx];
     let mut path = Vec::new();
-    let mut root = build(&mut win.root, &mut path, &win.active_path, in_copy_mode);
+    let mut root = build(&mut win.root, &mut path, &win.active_path, in_copy_mode, readers);
     // Mark the active pane and set copy mode info
     fn mark_active(
         node: &mut LayoutJson,
@@ -949,6 +1121,7 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
     let emacs = app.mode_keys == "emacs";
     // Search match and mark highlights of the focused copy-mode pane (#694).
     let hl = if in_copy { crate::copy_mode::copy_highlights(app) } else { Vec::new() };
+    let readers = crate::window_ops::frame_marks_record_readers(app);
 
     // ── tiny helpers (no captures needed, so plain `fn` items) ───────
 
@@ -1034,6 +1207,7 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
         emacs: bool,
         hl: &[[u16; 4]],
         clocks: ClockMarks<'_>,
+        readers: bool,
         out: &mut String,
     ) {
         match node {
@@ -1052,7 +1226,7 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
                 for (i, c) in children.iter_mut().enumerate() {
                     if i > 0 { out.push(','); }
                     cur_path.push(i);
-                    write_node(c, cur_path, active_path, in_copy, scroll_off, anchor, anchor_scroll, cpos, pos_scroll, sel_mode, emacs, hl, clocks, out);
+                    write_node(c, cur_path, active_path, in_copy, scroll_off, anchor, anchor_scroll, cpos, pos_scroll, sel_mode, emacs, hl, clocks, readers, out);
                     cur_path.pop();
                 }
                 out.push_str("]}");
@@ -1067,6 +1241,9 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
                 const FLAG_BLINK: u8    = 32;
                 const FLAG_HIDDEN: u8   = 64;
                 const FLAG_STRIKETHROUGH: u8 = 128;
+                // Below 22523 a record reader wants the mouse too (see
+                // `window_ops::legacy_record_reader`); asked before the lock.
+                let reader_mouse = crate::window_ops::leaf_record_reader(p, readers, *cur_path == active_path);
 
                 // If the pane is squelched, emit a blank leaf.
                 if p.squelch_until.is_some() {
@@ -1165,9 +1342,10 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
                             })
                         })
                     };
-                    // Strict — explicit mouse protocol only (see Leaf field doc).
+                    // Strict: an explicit mouse protocol only (see the Leaf
+                    // field doc), or a record reader below 22523.
                     let wants_mouse =
-                        screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None;
+                        screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None || reader_mouse;
 
                     // Snapshot rows_v2 (run-merged)
                     let mut snap_rows: Vec<RowSnap> = Vec::with_capacity(p.last_rows as usize);
@@ -1560,7 +1738,7 @@ pub fn dump_layout_json_fast(app: &mut AppState) -> io::Result<String> {
     let clocks = ClockMarks { focused: focused_clock, parked: &app.clock_panes };
     write_node(
         &mut win.root, &mut path, &active_path,
-        in_copy, scroll_off, anchor, anchor_scroll, cpos, pos_scroll, sel_mode, emacs, &hl, clocks, &mut out,
+        in_copy, scroll_off, anchor, anchor_scroll, cpos, pos_scroll, sel_mode, emacs, &hl, clocks, readers, &mut out,
     );
     Ok(out)
 }
@@ -1631,7 +1809,7 @@ pub fn layout_main_sizes(total: u16, main_opt: &str, other_opt: &str, default_ma
 /// Collects ALL leaf panes and rebuilds the tree structure from scratch, in
 /// cells, the way tmux's layout-set.c does it, and leaves the active pane
 /// where it was: tmux's layout_set never touches `w->active`.
-pub fn apply_layout(app: &mut AppState, layout: &str) {
+pub fn apply_layout(app: &mut AppState, layout: &str) -> Result<(), String> {
     // #648: main-pane-width / main-pane-height are WINDOW options, so the
     // layout this window gets comes from this window's own entries with the
     // server wide values as the parent. Resolved before the mutable borrow.
@@ -1651,6 +1829,20 @@ pub fn apply_layout(app: &mut AppState, layout: &str) {
     let (w, h) = (if area.width > 0 { area.width } else { 120 }, if area.height > 0 { area.height } else { 30 });
     let active_id = crate::tree::get_active_pane_id(&win.root, &win.active_path);
 
+    // A preset name (or the start of exactly one) picks that preset; anything
+    // else must be a layout string that fits this window's panes, checked
+    // before the tree is touched, as tmux layout_parse does (#1142). A string
+    // that did not fit used to drop panes: two panes on a three cell string
+    // left the window with none, three on a two cell string lost the third.
+    let preset = layout_set_lookup(layout);
+    let custom = match preset {
+        Some(_) => None,
+        None => {
+            let npanes = crate::tree::count_panes(&win.root);
+            Some(layout_parse_checked(layout, npanes).map_err(|cause| format!("{}: {}", cause, layout))?)
+        }
+    };
+
     // Collect all leaf panes from the current tree
     let old_root = std::mem::replace(&mut win.root, Node::Split { kind: LayoutKind::Horizontal, sizes: vec![], children: vec![] });
     let mut leaves = crate::tree::collect_leaves(old_root);
@@ -1660,7 +1852,7 @@ pub fn apply_layout(app: &mut AppState, layout: &str) {
         if let Some(leaf) = leaves.into_iter().next() {
             win.root = leaf;
         }
-        return;
+        return Ok(());
     }
 
     // Equal weights, for when there is not a cell for every pane.
@@ -1676,14 +1868,11 @@ pub fn apply_layout(app: &mut AppState, layout: &str) {
     let min_cols = crate::pane::MIN_PTY_COLS;
 
     // tmux layout_set_select records the layout for next/previous-layout.
-    let lname = layout.to_lowercase();
-    let canonical = match lname.as_str() {
-        "even-h" => "even-horizontal", "even-v" => "even-vertical",
-        "main-h" => "main-horizontal", "main-v" => "main-vertical", other => other,
-    };
-    if let Some(i) = LAYOUT_NAMES.iter().position(|n| *n == canonical) { win.layout_index = i + 1; }
+    if let Some(i) = preset.and_then(|name| LAYOUT_NAMES.iter().position(|n| *n == name)) {
+        win.layout_index = i + 1;
+    }
 
-    match lname.as_str() {
+    match preset.unwrap_or("") {
         "even-horizontal" | "even-h" => {
             let sizes = spread(w, pane_count);
             win.root = Node::Split { kind: LayoutKind::Horizontal, sizes, children: leaves };
@@ -1751,8 +1940,10 @@ pub fn apply_layout(app: &mut AppState, layout: &str) {
                 else { Node::Split { kind: LayoutKind::Vertical, sizes: row_sizes, children: row_nodes } };
         }
         _ => {
-            // Unknown layout name — try to parse as tmux layout string
-            let new_root = parse_tmux_layout_string(layout, &mut leaves);
+            // A checked layout string: one cell per pane, so every pane
+            // gets a cell, and each cell's size is its split weight, so the
+            // cells come back as written.
+            let new_root = custom.as_ref().and_then(|parsed| layout_node_to_node(parsed, &mut leaves));
             if let Some(root) = new_root {
                 win.root = root;
             } else {
@@ -1768,6 +1959,21 @@ pub fn apply_layout(app: &mut AppState, layout: &str) {
     win.active_path = active_id
         .and_then(|id| crate::tree::find_path_by_id(&win.root, id))
         .unwrap_or_else(|| crate::tree::first_leaf_path(&win.root));
+    Ok(())
+}
+
+/// tmux layout_set_lookup: a preset's full name, or the start of exactly one
+/// (`even-h`, `ti`); a start shared by two presets names none. psmux has
+/// always taken the names in any case.
+pub fn layout_set_lookup(name: &str) -> Option<&'static str> {
+    let lname = name.to_lowercase();
+    if let Some(n) = LAYOUT_NAMES.iter().find(|n| **n == lname) { return Some(n); }
+    if lname.is_empty() { return None; }
+    let mut hits = LAYOUT_NAMES.iter().filter(|n| n.starts_with(lname.as_str()));
+    match (hits.next(), hits.next()) {
+        (Some(n), None) => Some(n),
+        _ => None,
+    }
 }
 
 const LAYOUT_NAMES: [&str; 5] = ["even-horizontal", "even-vertical", "main-horizontal", "main-vertical", "tiled"];
@@ -1785,7 +1991,7 @@ pub fn cycle_layout(app: &mut AppState) {
     let n = LAYOUT_NAMES.len();
     let next_idx = if win.layout_index == 0 { 0 } else { win.layout_index % n };
     win.layout_index = next_idx + 1;
-    apply_layout(app, LAYOUT_NAMES[next_idx]);
+    let _ = apply_layout(app, LAYOUT_NAMES[next_idx]);
 }
 
 /// Cycle through available layouts (reverse): tmux layout_set_previous.
@@ -1795,7 +2001,7 @@ pub fn cycle_layout_reverse(app: &mut AppState) {
     let n = LAYOUT_NAMES.len();
     let prev_idx = if win.layout_index == 0 { n - 1 } else { (win.layout_index - 1 + n - 1) % n };
     win.layout_index = prev_idx + 1;
-    apply_layout(app, LAYOUT_NAMES[prev_idx]);
+    let _ = apply_layout(app, LAYOUT_NAMES[prev_idx]);
 }
 
 /// Parse a tmux layout string into a Node tree.
@@ -1853,16 +2059,6 @@ pub fn parse_layout_string(layout_str: &str) -> Option<LayoutNode> {
     Some(node)
 }
 
-/// Parse a tmux layout string into a Node tree using existing panes.
-///
-/// Parses the layout string into a LayoutNode descriptor, then converts
-/// it to a Node tree by assigning panes from the provided vec in leaf order.
-/// Returns `None` if parsing fails or there aren't enough panes.
-pub fn parse_tmux_layout_string(layout_str: &str, panes: &mut Vec<Node>) -> Option<Node> {
-    let layout = parse_layout_string(layout_str)?;
-    layout_node_to_node(&layout, panes)
-}
-
 /// The split weights for a parsed split's children: each child's cell size
 /// along the split axis.  `split_with_gaps` hands out the parent's cells less
 /// the borders in proportion to the weights, and the children of a tmux
@@ -1879,6 +2075,133 @@ pub fn layout_split_weights(kind: LayoutKind, children: &[LayoutNode]) -> Vec<u1
         return vec![100 / n; children.len()];
     }
     dims
+}
+
+/// select-layout's check of a layout string for a window of `npanes` panes,
+/// tmux layout_parse (layout-custom.c): the checksum must be the body's and
+/// the body one whole cell; while there are more cells than panes the bottom
+/// right cell goes and its neighbour takes its space; more panes than cells
+/// is refused; the top cell is set to what its children add up to; and every
+/// split's children must fill it exactly. The error is tmux's cause, which
+/// the caller follows with `: <layout>`.
+pub fn layout_parse_checked(layout_str: &str, npanes: usize) -> Result<LayoutNode, String> {
+    let invalid = || "invalid layout".to_string();
+    // A saved layout read back on Windows can carry the line's \r.
+    let s = layout_str.trim();
+    let b = s.as_bytes();
+    if b.len() < 5 || b[4] != b',' || !b[..4].iter().all(u8::is_ascii_hexdigit) {
+        return Err(invalid());
+    }
+    let csum = u16::from_str_radix(&s[..4], 16).map_err(|_| invalid())?;
+    let body = &s[5..];
+    if csum != crate::control::layout_checksum(body) {
+        return Err(invalid());
+    }
+    let (mut root, used) = parse_layout_node(body).ok_or_else(invalid)?;
+    if used != body.len() {
+        return Err(invalid());
+    }
+    loop {
+        let ncells = root.count_leaves();
+        if npanes > ncells {
+            return Err(format!("have {} panes but need {}", npanes, ncells));
+        }
+        if npanes == ncells { break; }
+        root = layout_destroy_bottomright(root);
+    }
+    // Older tmux wrote some top cells a size off; the children decide.
+    if let LayoutNode::Split { kind, width, height, children, .. } = &mut root {
+        if !children.is_empty() {
+            let (mut sx, mut sy) = (0u32, 0u32);
+            for c in children.iter() {
+                match kind {
+                    LayoutKind::Horizontal => { sy = c.height() as u32 + 1; sx += c.width() as u32 + 1; }
+                    LayoutKind::Vertical => { sx = c.width() as u32 + 1; sy += c.height() as u32 + 1; }
+                }
+            }
+            match (u16::try_from(sx - 1), u16::try_from(sy - 1)) {
+                (Ok(w), Ok(h)) => { *width = w; *height = h; }
+                _ => return Err("size mismatch after applying layout".to_string()),
+            }
+        }
+    }
+    if !layout_check(&root) {
+        return Err("size mismatch after applying layout".to_string());
+    }
+    Ok(root)
+}
+
+/// tmux layout_check: each split's children span it across and add up to it
+/// (with a border between each two) along it.
+fn layout_check(node: &LayoutNode) -> bool {
+    let LayoutNode::Split { kind, width, height, children, .. } = node else { return true };
+    let mut n: u32 = 0;
+    for c in children {
+        let (across, along) = match kind {
+            LayoutKind::Horizontal => (c.height() == *height, c.width()),
+            LayoutKind::Vertical => (c.width() == *width, c.height()),
+        };
+        if !across || !layout_check(c) { return false; }
+        n += along as u32 + 1;
+    }
+    let size = match kind { LayoutKind::Horizontal => *width, LayoutKind::Vertical => *height };
+    n.wrapping_sub(1) == size as u32
+}
+
+/// tmux layout_find_bottomright + layout_destroy_cell for a layout that has
+/// more cells than the window has panes: the last cell of the last split
+/// goes, the cell before it grows by its size and border, and a split left
+/// with one cell is replaced by that cell.
+fn layout_destroy_bottomright(node: LayoutNode) -> LayoutNode {
+    let LayoutNode::Split { kind, width, height, x, y, mut children } = node else { return node };
+    let Some(last) = children.pop() else {
+        return LayoutNode::Split { kind, width, height, x, y, children };
+    };
+    match last {
+        LayoutNode::Split { .. } => children.push(layout_destroy_bottomright(last)),
+        LayoutNode::Leaf { .. } => {
+            let change = match kind { LayoutKind::Horizontal => last.width(), LayoutKind::Vertical => last.height() } as u32 + 1;
+            if let Some(prev) = children.last_mut() {
+                layout_resize_adjust(prev, kind, change);
+            }
+        }
+    }
+    if children.len() == 1 {
+        return children.pop().unwrap();
+    }
+    LayoutNode::Split { kind, width, height, x, y, children }
+}
+
+/// tmux layout_resize_adjust, growing only: a cell grows by `change` along
+/// `kind`; a split across it grows every child by all of it, a split along
+/// it hands it out one cell at a time from the first child.
+fn layout_resize_adjust(node: &mut LayoutNode, kind: LayoutKind, change: u32) {
+    let grow = |v: &mut u16, by: u32| *v = (*v as u32 + by).min(u16::MAX as u32) as u16;
+    match node {
+        LayoutNode::Leaf { width, height, .. } => match kind {
+            LayoutKind::Horizontal => grow(width, change),
+            LayoutKind::Vertical => grow(height, change),
+        },
+        LayoutNode::Split { kind: own, width, height, children, .. } => {
+            match kind {
+                LayoutKind::Horizontal => grow(width, change),
+                LayoutKind::Vertical => grow(height, change),
+            }
+            if children.is_empty() { return; }
+            if *own != kind {
+                for c in children.iter_mut() { layout_resize_adjust(c, kind, change); }
+            } else {
+                let mut left = change;
+                while left > 0 {
+                    for c in children.iter_mut() {
+                        if left == 0 { break; }
+                        layout_resize_adjust(c, kind, 1);
+                        left -= 1;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Convert a LayoutNode descriptor tree into a Node tree,
@@ -1985,6 +2308,10 @@ fn parse_layout_children(s: &str, closing: char) -> Option<(Vec<LayoutNode>, usi
 mod test_layout;
 
 #[cfg(test)]
+#[path = "../tests-rs/test_typing_layout_json_parse.rs"]
+mod tests_typing_layout_json_parse;
+
+#[cfg(test)]
 #[path = "../tests-rs/test_layout_set_tmux.rs"]
 mod test_layout_set_tmux;
 
@@ -2003,3 +2330,7 @@ mod test_issue1030_copy_mode_hyperlink;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue685_pane_palette.rs"]
 mod test_issue685_pane_palette;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue1142_select_layout_string.rs"]
+mod test_issue1142_select_layout_string;

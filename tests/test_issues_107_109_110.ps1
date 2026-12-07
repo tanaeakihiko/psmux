@@ -241,7 +241,7 @@ try {
 
     if ($cap -match "PROFILE_PATH=.+Microsoft\.PowerShell_profile\.ps1") {
         Write-Pass "109.2: `$PROFILE variable is accessible in psmux pane"
-    } elseif ($cap -match "PROFILE_PATH=") {
+    } elseif ($cap -match "(?m)^PROFILE_PATH=") {
         Write-Pass "109.2: `$PROFILE variable accessible (non-standard path)"
     } else {
         Write-Fail "109.2: `$PROFILE not found in output. Got:`n$cap"
@@ -441,7 +441,7 @@ try {
     Start-Sleep -Seconds 2
     $cap = Capture-Pane $S110
 
-    if ($cap -match "UVAL=\[\]" -or ($cap -match "UVAL=" -and $cap -notmatch "UVAL=\[should_vanish\]")) {
+    if ($cap -match "UVAL=\[\]" -or ($cap -match "(?m)^UVAL=" -and $cap -notmatch "UVAL=\[should_vanish\]")) {
         Write-Pass "110.5: Unset variable not propagated to new pane"
     } else {
         Write-Fail "110.5: Unset variable still present. Got:`n$cap"
@@ -545,12 +545,17 @@ try {
 
     # Use split-window to open bash, then send-keys to echo
     & $PSMUX -L $NS split-window -h -t $SCOMPAT "$gitBash" 2>&1 | Out-Null
-    Start-Sleep -Milliseconds 1500
+
+    # A Git Bash login can take several seconds where MSYS forks are slow, so
+    # wait for its prompt before typing and poll for the marker afterwards
+    # instead of fixed sleeps.
+    $deadline = (Get-Date).AddSeconds(20)
+    do { Start-Sleep -Milliseconds 300; $cap = Capture-Pane $SCOMPAT } while ($cap -notmatch '\$\s*$' -and (Get-Date) -lt $deadline)
 
     & $PSMUX -L $NS send-keys -t $SCOMPAT "echo BASH_ALIVE" Enter
-    Start-Sleep -Seconds 2
-    $cap = Capture-Pane $SCOMPAT
-    if ($cap -match "BASH_ALIVE") {
+    $deadline = (Get-Date).AddSeconds(20)
+    do { Start-Sleep -Milliseconds 300; $cap = Capture-Pane $SCOMPAT } while ($cap -notmatch "(?m)^BASH_ALIVE" -and (Get-Date) -lt $deadline)
+    if ($cap -match "(?m)^BASH_ALIVE") {
         Write-Pass "COMPAT.2: Git Bash pane works"
     } else {
         Write-Fail "COMPAT.2: Git Bash output not found. Got:`n$cap"
@@ -585,10 +590,10 @@ try {
     $cap = ""
     while ($swWsl.ElapsedMilliseconds -lt 10000) {
         $cap = Capture-Pane $SCOMPAT
-        if ($cap -match "WSL_ALIVE") { break }
+        if ($cap -match "(?m)^WSL_ALIVE") { break }
         Start-Sleep -Milliseconds 500
     }
-    if ($cap -match "WSL_ALIVE") {
+    if ($cap -match "(?m)^WSL_ALIVE") {
         Write-Pass "COMPAT.3: WSL pane works"
     } else {
         Write-Fail "COMPAT.3: WSL output not found. Got:`n$cap"
@@ -610,7 +615,7 @@ try {
     Start-Sleep -Seconds 2
     $cap = Capture-Pane $SCOMPAT
 
-    if ($cap -match "PWSH_ALIVE") {
+    if ($cap -match "(?m)^PWSH_ALIVE") {
         Write-Pass "COMPAT.4: pwsh session works"
     } else {
         Write-Fail "COMPAT.4: pwsh output not found. Got:`n$cap"

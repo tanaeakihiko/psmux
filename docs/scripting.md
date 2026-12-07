@@ -194,7 +194,8 @@ set -g pane-border-format " #{pane_index}: #{pane_title} "
 ## Popups
 
 ```powershell
-# Open a popup running a command
+# Open a popup running a command; it stays open when the command ends,
+# Escape or C-c closes it
 psmux display-popup "Get-Process"
 
 # Set width and height (absolute or percentage)
@@ -203,11 +204,15 @@ psmux display-popup -w 80% -h 50% "htop"
 # Set the starting directory
 psmux display-popup -d "C:\Projects" -w 100 -h 30
 
-# Close popup on command exit (default behavior, -E inverts it)
+# Close the popup when the command exits
 psmux display-popup -E "git log --oneline -20"
 
-# Keep popup open after command finishes
-psmux display-popup -K "echo done"
+# Close it only when the command exits with 0; otherwise it stays open
+# with the command's output until Escape or C-c (-k: any key)
+psmux display-popup -EE "cargo build"
+
+# psmux: keep the popup open after the command finishes, even with -E
+psmux display-popup -K -E "echo done"
 
 # Title the frame, pick its lines and colours (tmux flags)
 psmux display-popup -T "Logs" -b rounded -S "fg=#3b434d" -s "bg=colour235" "Get-Content app.log -Wait"
@@ -215,6 +220,17 @@ psmux display-popup -T "Logs" -b rounded -S "fg=#3b434d" -s "bg=colour235" "Get-
 # No frame: the command draws its own and gets the whole 80x24 area
 psmux display-popup -B -E -w 80 -h 24 "lazygit"
 ```
+
+As in tmux, `display-popup` run from a shell or a script waits until the popup closes and exits with the exit code of the command in it, so a script can use a popup as a step:
+
+> **Behaviour change (#1111):** before this, a `display-popup` without `-E` closed as soon as its command ended, Escape was passed to the command, and a call from a script returned at once with exit code 0. psmux now follows tmux: without `-E` the popup stays open until a key closes it, Escape or C-c close it even while the command runs, and the call waits. Add `-E` to bindings and scripts that relied on the old default.
+
+```powershell
+psmux display-popup -E -w 90% -h 90% "vim notes.txt"
+if ($LASTEXITCODE -ne 0) { "vim exited with $LASTEXITCODE" }
+```
+
+Without `-E`, or with `-EE` and a command that fails, the popup stays open after its command ends, so the call returns when it is closed with Escape or C-c, still with the command's exit code. A popup closed before its command ends (by Escape or C-c without `-E`, by `display-popup -C`, or by opening another popup over it) gives 129, tmux's code for it. With no client attached to the session nobody could close the popup, so the call returns at once there with exit code 0. If the last client detaches while a call is waiting, the call returns then with the code tmux gives when a popup's client goes away: the command's exit code if it has ended, else 129. Unlike tmux, which destroys the popup with its client, psmux keeps the popup on the session, so it is still there when a client attaches again. A popup opened by a key binding or from the command prompt never holds anything up. To open a popup from a script without waiting, start the call in the background, for example with `Start-Process`.
 
 ## Menus
 
@@ -1329,8 +1345,17 @@ psmux new-session -s work -n "editor"
 ### new-pane (floating panes)
 
 `new-pane` (alias `newp`) creates a pane that floats **above** the tiled layout instead of taking
-space from it. It has its own border and title, and with `mouse` on it can be dragged to move and
-dragged by its edge to resize.
+space from it. It has its own border and title. With `mouse` on it takes the mouse as in tmux:
+
+| Where | Press | Drag |
+|-------|-------|------|
+| Inside | Makes it the active pane and brings it to the front; a program in it that asked for the mouse gets the click | Goes to that program |
+| Top border | Makes it the active pane and brings it to the front | Moves the pane |
+| Left, right or bottom border | The same | Resizes that side only |
+| A corner (a left one also from the top or bottom border cell next to it) | The same | Resizes both ways |
+
+A press where floating panes overlap goes to the front one. A pane with `-B none` has no border,
+so it cannot be moved or resized with the mouse.
 
 ```powershell
 # A 60x20 floating pane at column 10, row 5
@@ -1360,8 +1385,9 @@ psmux new-pane -E -x 40 -y 10
 | `-P` | Print the new pane id |
 | `-E` | Create the pane empty, with no shell |
 
-A floating pane is not part of the window's layout tree, so it does not appear in `list-panes`
-output and layout commands such as `select-layout` leave it alone.
+A floating pane is not part of the window's layout tree, so layout commands such as
+`select-layout` leave it alone. `list-panes` lists it after the tiled panes, with
+`#{pane_floating_flag}` set to 1, the front one last.
 
 ## Copy Mode Commands (`send-keys -X`)
 

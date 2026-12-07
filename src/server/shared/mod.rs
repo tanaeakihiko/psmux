@@ -33,6 +33,7 @@
 use std::io::Write;
 
 pub(crate) mod buffers;
+mod groups;
 pub(crate) mod ids;
 pub(crate) mod registry;
 pub(crate) mod reply;
@@ -41,8 +42,11 @@ pub(crate) mod router;
 mod cli;
 mod dispatch;
 mod frame;
+mod moves;
 mod refused;
 mod server;
+mod source;
+mod wait_for;
 
 /// The name of the environment switch.
 pub const ENV_VAR: &str = "PSMUX_SERVER_MODE";
@@ -274,6 +278,84 @@ pub fn check_server_start() -> Result<(), String> {
     }
 }
 
+/// `new-session -t GROUP` run by the in server arm (commands.rs) of the
+/// shared server: a binding, the prompt or a hook (#798). True when this
+/// function took the line; false outside the shared server (first check, so
+/// a per session server goes on with master's arm unchanged) and for a line
+/// without `-t`.
+pub fn new_grouped_session_inside(app: &mut crate::types::AppState, parts: &[&str]) -> bool {
+    if !server::in_shared_server() {
+        return false;
+    }
+    if !matches!(resolve_for_this_process(), Ok(ServerMode::Shared)) {
+        return false;
+    }
+    cli::start_grouped_inside(app, parts)
+}
+
+/// `new-session -t GROUP` on a connection of the shared server (connection.rs
+/// arm: a binding's or the prompt's line from an attached client). None
+/// outside the shared server (first check, so a per session server's arm
+/// runs exactly master's code) and for a line without `-t`; otherwise the new
+/// session's name and whether `-d` was given, or the error to report.
+pub fn grouped_start_on_connection(words: &[String]) -> Option<Result<(String, bool), String>> {
+    if !server::in_shared_server() {
+        return None;
+    }
+    if !matches!(resolve_for_this_process(), Ok(ServerMode::Shared)) {
+        return None;
+    }
+    cli::start_grouped_on_connection(words)
+}
+
+/// `kill-session -g` run by the in server arm (commands.rs) of the shared
+/// server: marks the session so the loop ends its whole group with it
+/// (tmux cmd-kill-session.c). Does nothing outside the shared server.
+/// `args` are the words after the command name.
+pub fn note_group_kill(session_name: &str, args: &[&str]) {
+    if !server::in_shared_server() {
+        return;
+    }
+    if groups::kill_session_wants_group(args) {
+        server::mark_group_kill(session_name);
+    }
+}
+
+/// A config line `config::parse_config_line` is about to apply in place.
+/// Inside the shared server, while a runtime `source-file` parses, its server
+/// wide writes are noted so every session gets them (`source`). Does nothing
+/// outside the shared server.
+pub fn note_config_line(line: &str) {
+    if !server::in_shared_server() {
+        return;
+    }
+    source::note_applied_line(line);
+}
+
+/// `kill-session -g` on a connection of the shared server (connection.rs
+/// arm): marks the session it ends so the loop ends its group too. `words`
+/// are the command's own words. Does nothing outside the shared server.
+pub fn note_group_kill_on_connection(words: &[String]) {
+    if !server::in_shared_server() {
+        return;
+    }
+    server::note_group_kill_on_connection(words);
+}
+
+/// The line the CLI's `kill-session` sends the session (main.rs): master's
+/// `kill-session` unless `-g` is given AND the switch says shared, when it is
+/// `kill-session -g` for the shared server to end the group. The flags are
+/// read first, so a line without `-g` reads nothing else.
+pub fn cli_kill_session_line<S: AsRef<str>>(args: &[S]) -> &'static str {
+    if !groups::kill_session_wants_group(args) {
+        return "kill-session\n";
+    }
+    match resolve_for_this_process() {
+        Ok(ServerMode::Shared) => "kill-session -g\n",
+        _ => "kill-session\n",
+    }
+}
+
 pub fn queue_loop_start(
     name: Option<&str>,
     window_name: Option<&str>,
@@ -305,6 +387,39 @@ pub fn queue_loop_start(
         },
     );
     true
+}
+
+/// The CLI's join-pane / move-pane between two sessions (main.rs), round 23:
+/// the `-s` to send the target session's listener when ONE live shared
+/// server holds both sessions (their `.pid` anchors name the namespace's
+/// shared server), so the server moves the pane in process (`across`)
+/// instead of the CLI extracting it into a proxy pane. The source keeps its
+/// session: `src_base` (the source session's registry base) is prefixed to a
+/// `-s` that names none. None in every other case, which leaves the CLI's
+/// cross session path exactly as it was.
+pub fn cli_join_in_process(ns: Option<&str>, src_base: &str, tgt_base: &str, source_spec: &str) -> Option<String> {
+    let marker = registry::live_marker(ns)?;
+    let pid_of = |base: &str| {
+        std::fs::read_to_string(crate::paths::pid_file(base))
+            .ok()
+            .and_then(|text| crate::session::parse_pid_file_contents(text.trim()))
+            .map(|(pid, _)| pid)
+    };
+    if pid_of(src_base) != Some(marker.pid) || pid_of(tgt_base) != Some(marker.pid) {
+        return None;
+    }
+    Some(cli_join_source(src_base, source_spec))
+}
+
+/// `cli_join_in_process`'s `-s`: `source_spec` when it names its session or
+/// is a server wide `%N` / `@N`, else the same window and pane in `src_base`.
+pub fn cli_join_source(src_base: &str, source_spec: &str) -> String {
+    let t = source_spec.trim();
+    if moves::session_part(t).is_some() || crate::cli::strip_exact_match_prefix(t).starts_with(['%', '@']) {
+        return t.to_string();
+    }
+    let half = if t.is_empty() { ":".to_string() } else { crate::cross_session::window_pane_half(t) };
+    format!("{}{}", src_base, half)
 }
 
 pub fn run_in_other_session(app: &crate::types::AppState, parts: &[&str], cmd: &str) -> bool {
@@ -410,6 +525,24 @@ pub fn set_on_running_per_session_server(value: &str) -> Result<(), String> {
         Err(()) => Err(format!("unknown value: {}", value.trim())),
     }
 }
+
+/// The `set` line that carries a customize-mode edit (`value`) or reset to
+/// default (`None`) of option `name` to the other sessions of the shared
+/// server (round 22): `set -s` for a server option, `set -g` for the rest,
+/// as tmux's customize-mode writes the global options.
+pub(crate) fn customize_write(_app: &crate::types::AppState, name: &str, value: Option<&str>) -> String {
+    let server = crate::server::option_catalog::option_definition(name)
+        .is_some_and(|d| d.scope.as_str() == "server");
+    let flag = if server { "-s" } else { "-g" };
+    match value {
+        Some(v) => format!("set {} {} {}", flag, crate::util::quote_arg_if_needed(name), crate::util::quote_arg_if_needed(v)),
+        None => format!("set {}u {}", flag, crate::util::quote_arg_if_needed(name)),
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests-rs/test_issue798_shared_menus_shell.rs"]
+mod tests_issue798_shared_menus_shell;
 
 #[cfg(test)]
 #[path = "../../../tests-rs/test_issue798_server_mode_switch.rs"]

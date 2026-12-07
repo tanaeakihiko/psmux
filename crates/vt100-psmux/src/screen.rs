@@ -290,6 +290,9 @@ pub struct Screen {
     /// (colour.c:1227 at tag 3.8); a respawn keeps them.
     default_colours: DefaultColours,
 
+    /// The cursor style the program set. See [`Screen::cursor_style`].
+    cursor_style: CursorStyle,
+
     /// True once the output stream asked its terminal for win32 input mode
     /// (`CSI ?9001h`).  On a psmux pane that request comes from the pane's
     /// console host itself, as the very first bytes it writes (`ESC[?9001h
@@ -311,6 +314,11 @@ pub struct Screen {
     /// exactly as tmux's input.c does (INPUT_CSI_MODSET / INPUT_CSI_MODOFF),
     /// and reset by RIS.  Issue #860.
     extended_keys_mode: u8,
+    /// Focus reporting (`CSI ? 1004 h`) as the program in the pane set it,
+    /// tmux's `MODE_FOCUSON`. See [`Screen::focus_reporting`].
+    focus_reporting: bool,
+    /// The previous private mode CSI, for [`Screen::focus_reporting`].
+    focus_sequence: FocusSequence,
     /// The tab stops, one per column, as tmux's `s->tabs`. Both screens share
     /// them, as tmux keeps one table for the normal and the alternate screen,
     /// and a change of width puts back the default (screen.c:373 at tag 3.8).
@@ -447,6 +455,39 @@ impl DefaultColours {
     }
 }
 
+/// The cursor's shape and blink, tmux's `s->cstyle` and the
+/// `MODE_CURSOR_BLINKING` bit of `s->mode` (`screen_set_cursor_style`,
+/// screen.c:221-252 at tag 3.8).
+#[derive(Clone, Copy, Debug, Default)]
+struct CursorStyle {
+    /// 0 is none, tmux's `SCREEN_CURSOR_DEFAULT`, then 1 a block, 2 an
+    /// underline and 3 a bar.
+    shape: u8,
+    /// Set by DECSCUSR 1, 3 and 5 and by `CSI ? 12 h`, cleared by DECSCUSR 2,
+    /// 4 and 6, by `CSI ? 12 l` and by a reset of the modes.
+    blinking: bool,
+    /// tmux's `MODE_CURSOR_BLINKING_SET`: `CSI ? 12 h` or `CSI ? 12 l` set
+    /// the blink, until DECSCUSR 0 or a reset of the modes (input.c:1880-1883,
+    /// :1949-1951 and :2046-2048 at tag 3.8). With no shape either, the blink
+    /// is the `cursor-style` option's.
+    blinking_set: bool,
+}
+
+/// What the previous private mode CSI (`CSI ? ...`) was, as far as telling
+/// the console host's own `CSI ? 1004 h` from a program's goes. See
+/// [`Screen::focus_reporting`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum FocusSequence {
+    #[default]
+    Other,
+    /// `CSI ? 9001 h`.
+    Win32Input,
+    /// A `CSI ? ... l` that turned 1004 off.
+    FocusOff,
+    /// A `CSI ? 1004 h` taken as a program's, with the mode as it was before.
+    FocusOn { before: bool },
+}
+
 /// A pane's `pane-colours` default palette and the palette it draws with:
 /// the defaults with the OSC 4 entries laid over them, kept up to date as
 /// either changes so that drawing reads one table, as it did before #980.
@@ -532,8 +573,11 @@ impl Screen {
             scroll_on_clear: true,
             cursor_colour: CursorColour::new(),
             default_colours: DefaultColours::new(),
+            cursor_style: CursorStyle::default(),
             win32_input_requested: false,
             extended_keys_mode: initial_extended_keys_mode(),
+            focus_reporting: false,
+            focus_sequence: FocusSequence::Other,
         }
     }
 
@@ -760,11 +804,15 @@ impl Screen {
         let scroll_on_clear = self.scroll_on_clear;
         let cursor_colour = self.cursor_colour;
         let default_colours = self.default_colours;
+        let cursor_shape = self.cursor_style.shape;
         let mut program_status = std::mem::take(&mut self.program_status);
         program_status.clear();
         let program_status_enabled = self.program_status_enabled;
         *self = Self::new(size, scrollback_len);
         self.default_colours = default_colours;
+        // The modes go, the cursor's blink with them, but not its shape
+        // (screen.c:117 at tag 3.8).
+        self.cursor_style.shape = cursor_shape;
         self.program_status = program_status;
         self.program_status_enabled = program_status_enabled;
         self.grid.put_scrollback(history);
@@ -866,6 +914,31 @@ impl Screen {
     pub(crate) fn set_program_background(&mut self, colour: Option<(u8, u8, u8)>) {
         if self.default_colours.program_enabled {
             self.default_colours.bg.program = colour;
+        }
+    }
+
+    /// The cursor style the program set with DECSCUSR, numbered as DECSCUSR
+    /// numbers it: 1 to 6, or 0 when it set no shape, or set 0. The blink
+    /// that `CSI ? 12 h` and `CSI ? 12 l` set counts only with a shape, as in
+    /// tmux's `input_handle_decrqss` (input.c:2571-2590 at tag 3.8).
+    #[must_use]
+    pub fn cursor_style(&self) -> u8 {
+        match self.cursor_style.shape {
+            0 => 0,
+            shape => shape * 2 - u8::from(self.cursor_style.blinking),
+        }
+    }
+
+    /// DECSCUSR, `CSI Ps SP q`, as tmux's `screen_set_cursor_style`
+    /// (screen.c:221-252 at tag 3.8): 0 drops the shape and leaves the blink,
+    /// and a style past 6 changes nothing.
+    pub(crate) fn decscusr(&mut self, style: u16) {
+        if let Ok(style @ 1..=6) = u8::try_from(style) {
+            self.cursor_style.shape = (style + 1) / 2;
+            self.cursor_style.blinking = style % 2 == 1;
+        } else if style == 0 {
+            self.cursor_style.shape = 0;
+            self.cursor_style.blinking_set = false;
         }
     }
 
@@ -1427,8 +1500,7 @@ impl Screen {
         self.extended_keys_mode
     }
 
-    /// Carry [`Self::extended_keys_mode`] into a fresh screen that replaces
-    /// this one for the same application (clear-history swaps the parser).
+    /// Set [`Self::extended_keys_mode`], 0 to 2.
     pub fn set_extended_keys_mode(&mut self, mode: u8) {
         self.extended_keys_mode = mode.min(2);
     }
@@ -1448,13 +1520,6 @@ impl Screen {
     pub(crate) fn xtmodkeys_off(&mut self, resource: u16) {
         self.extended_keys_mode =
             xtmodkeys_off_mode(self.extended_keys_mode, extended_keys_option(), resource);
-    }
-
-    /// Carry [`Self::win32_input_requested`] into a fresh screen that replaces
-    /// this one for the same output stream (clear-history swaps the parser
-    /// while the console host behind it stays the same).
-    pub fn set_win32_input_requested(&mut self, requested: bool) {
-        self.win32_input_requested = requested;
     }
 
     /// Returns the currently active [`MouseProtocolMode`].
@@ -1626,6 +1691,53 @@ impl Screen {
     /// Drain queries in parser dispatch order. Snapshots do not capture queries.
     pub fn take_queries(&mut self) -> Vec<crate::TerminalQuery> {
         std::mem::take(&mut self.pending_queries)
+    }
+
+    /// A DECRQM with the mode's value as it stands here, in the stream, where
+    /// tmux answers it (`INPUT_CSI_QUERY`, input.c:1638-1650, and
+    /// `INPUT_CSI_QUERY_PRIVATE`, input.c:1651-1722 at tag 3.8). Any other
+    /// query is returned as it is.
+    ///
+    /// 2031 stays 0, which tmux answers: psmux sends no theme change
+    /// notification (`CSI ? 997 ; Ps n`), so a program told the mode is known
+    /// would wait for notifications that never come.
+    ///
+    /// Kept out of line: the parser calls it for every query from
+    /// `csi_dispatch`, and inlined there it cost about 7% on a stream of
+    /// cursor moves and erases, which asks nothing.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn decrqm(&self, query: crate::TerminalQuery) -> crate::TerminalQuery {
+        let onoff = |on: bool| if on { 1 } else { 2 };
+        match query {
+            crate::TerminalQuery::DecrqmPrivate { mode, .. } => {
+                let value = match mode {
+                    1 => Some(onoff(self.application_cursor())),
+                    3 => Some(4),
+                    6 => Some(onoff(self.origin_mode())),
+                    7 => Some(onoff(self.autowrap())),
+                    12 => (self.cursor_style.shape != 0 || self.cursor_style.blinking_set)
+                        .then(|| onoff(self.cursor_style.blinking)),
+                    25 => Some(onoff(!self.hide_cursor())),
+                    47 | 1047 | 1049 => Some(onoff(self.alternate_screen())),
+                    1000 => Some(onoff(self.mouse_standard_flag())),
+                    1002 => Some(onoff(self.mouse_button_flag())),
+                    1003 => Some(onoff(self.mouse_all_flag())),
+                    1004 => Some(onoff(self.focus_reporting)),
+                    1005 => Some(onoff(self.mouse_utf8_flag())),
+                    1006 => Some(onoff(self.mouse_sgr_flag())),
+                    2004 => Some(onoff(self.bracketed_paste())),
+                    2026 => None,
+                    _ => Some(0),
+                };
+                crate::TerminalQuery::DecrqmPrivate { mode, value }
+            }
+            crate::TerminalQuery::DecrqmAnsi { mode, .. } => crate::TerminalQuery::DecrqmAnsi {
+                mode,
+                value: if mode == 4 { onoff(self.insert_mode()) } else { 0 },
+            },
+            other => other,
+        }
     }
 
     /// Queries past [`crate::MAX_PENDING_QUERIES`] before the host drains them
@@ -2913,6 +3025,9 @@ impl Screen {
         // The program's default colours go, as tmux's RIS clears the palette
         // they live in (input.c:1408); the styles' stay.
         let default_colours = self.default_colours.without_program();
+        // The cursor keeps its shape and loses its blink, which is a mode
+        // (`screen_write_reset`, screen-write.c:430 at tag 3.8).
+        let cursor_shape = self.cursor_style.shape;
         if scroll_on_clear {
             self.grid
                 .erase_all_into_history(crate::attrs::Attrs::default());
@@ -2929,6 +3044,7 @@ impl Screen {
         self.scroll_on_clear = scroll_on_clear;
         self.cursor_colour = cursor_colour;
         self.default_colours = default_colours;
+        self.cursor_style.shape = cursor_shape;
         if let Some(defaults) = pane_colours {
             self.pane_colours = Some(Box::new(PaneColours::new(defaults, None)));
         }
@@ -3171,12 +3287,49 @@ impl Screen {
         self.grid().origin_mode()
     }
 
+    /// Whether the program in the pane turned focus reporting on
+    /// (`CSI ? 1004 h`), tmux's `MODE_FOCUSON` (input.c:1698-1700 at tag 3.8).
+    ///
+    /// The console host turns the mode on too, for focus events of its own,
+    /// and its `CSI ? 1004 h` comes in the same output as the program's. Both
+    /// hosts write it beside a `CSI ? 9001 h`, when a pane starts and after
+    /// an RIS: the inbox conhost as `CSI ? 9001 h CSI ? 1004 h`, `OpenConsole`
+    /// 1.25 as `CSI ? 1004 h CSI ? 9001 h`. `OpenConsole`, which passes the
+    /// program's own on, also turns it back on right after the program turns
+    /// it off, before anything else, a `CSI ? 1004 ; 1000 l` included. So a
+    /// lone `CSI ? 1004 h` beside a lone `CSI ? 9001 h`, or right after a
+    /// `CSI ? ... l` that turned 1004 off, is the host's and does not count.
+    /// "Beside" and "right after" count only private mode CSIs, the one
+    /// kind the hosts write there, so that no other CSI pays for the check.
+    /// The inbox conhost of build 26300 passes neither the program's 1004 nor
+    /// a DECRQM on; the Windows 10 one (build 19045) passes both.
+    #[must_use]
+    pub fn focus_reporting(&self) -> bool {
+        self.focus_reporting
+    }
+
+    /// The previous private mode CSI, for [`Screen::focus_reporting`],
+    /// which a private mode CSI replaces. It is nearly always `Other`, which
+    /// needs no write.
+    #[inline]
+    pub(crate) fn take_focus_sequence(&mut self) -> FocusSequence {
+        match self.focus_sequence {
+            FocusSequence::Other => FocusSequence::Other,
+            previous => {
+                self.focus_sequence = FocusSequence::Other;
+                previous
+            }
+        }
+    }
+
     // CSI ? h
     pub(crate) fn decset(
         &mut self,
         params: &vte::Params,
+        previous: FocusSequence,
         mut unhandled: impl FnMut(&mut Self),
     ) {
+        let lone = params.len() == 1;
         for param in params {
             match param {
                 [1] => self.set_mode(MODE_APPLICATION_CURSOR),
@@ -3184,6 +3337,11 @@ impl Screen {
                 // DECAWM (input.c:2043 at tag 3.8).
                 [7] => self.clear_mode(MODE_NO_AUTOWRAP),
                 [9] => self.set_mouse_mode(MouseProtocolMode::Press),
+                // The cursor blinks (input.c:2046-2048 at tag 3.8).
+                [12] => {
+                    self.cursor_style.blinking = true;
+                    self.cursor_style.blinking_set = true;
+                }
                 [25] => self.clear_mode(MODE_HIDE_CURSOR),
                 // tmux clears the alternate screen for 47 as for 1049
                 // (screen_alternate_on), and keeps the cursor for both.
@@ -3217,8 +3375,26 @@ impl Screen {
                         self.enter_alternate_grid();
                     }
                 }
+                [1004] => {
+                    let host = lone && matches!(previous, FocusSequence::Win32Input | FocusSequence::FocusOff);
+                    if !host {
+                        if lone {
+                            self.focus_sequence = FocusSequence::FocusOn { before: self.focus_reporting };
+                        }
+                        self.focus_reporting = true;
+                    }
+                }
                 [2004] => self.set_mode(MODE_BRACKETED_PASTE),
-                [9001] => self.win32_input_requested = true,
+                [9001] => {
+                    self.win32_input_requested = true;
+                    if lone {
+                        // The `CSI ? 1004 h` just before it was the host's.
+                        if let FocusSequence::FocusOn { before } = previous {
+                            self.focus_reporting = before;
+                        }
+                        self.focus_sequence = FocusSequence::Win32Input;
+                    }
+                }
                 _ => unhandled(self),
             }
         }
@@ -3237,6 +3413,11 @@ impl Screen {
                 // DECAWM (input.c:1946 at tag 3.8).
                 [7] => self.set_mode(MODE_NO_AUTOWRAP),
                 [9] => self.clear_mouse_mode(MouseProtocolMode::Press),
+                // input.c:1949-1951 at tag 3.8.
+                [12] => {
+                    self.cursor_style.blinking = false;
+                    self.cursor_style.blinking_set = true;
+                }
                 [25] => self.set_mode(MODE_HIDE_CURSOR),
                 // 47 saves no cursor, so the cursor stays where the
                 // alternate screen left it (screen_alternate_off with cursor
@@ -3279,6 +3460,10 @@ impl Screen {
                     } else if let Some(pos) = carried {
                         self.grid.set_pos_absolute(pos);
                     }
+                }
+                [1004] => {
+                    self.focus_reporting = false;
+                    self.focus_sequence = FocusSequence::FocusOff;
                 }
                 [2004] => self.clear_mode(MODE_BRACKETED_PASTE),
                 _ => unhandled(self),
@@ -3330,8 +3515,13 @@ impl Screen {
         // XXX really i want to just be able to pass in a default Params
         // instance with a 0 in it, but vte doesn't allow creating new Params
         // instances
+        //
+        // vte hands a bare `CSI m` over as `0` too, so it keeps the OSC 8
+        // link as `CSI 0 m` does. tmux 3.8 takes a shortcut for no
+        // parameters (input.c:2387-2390) that 9e14c1f8 left as it was, and
+        // drops the link there; both console hosts keep it.
         if params.is_empty() {
-            self.attrs = crate::attrs::Attrs::default();
+            self.attrs.reset_rendition();
             return;
         }
 
@@ -3368,7 +3558,7 @@ impl Screen {
 
         loop {
             match next_param!() {
-                [0] => self.attrs = crate::attrs::Attrs::default(),
+                [0] => self.attrs.reset_rendition(),
                 [1] => self.attrs.set_bold(),
                 [2] => self.attrs.set_dim(),
                 [3] => self.attrs.set_italic(true),

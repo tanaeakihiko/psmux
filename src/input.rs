@@ -525,19 +525,19 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> io::Result<bool> {
                 }
                 // --- Meta+1..5 preset layouts (like tmux) ---
                 KeyCode::Char('1') if key.modifiers.contains(KeyModifiers::ALT) => {
-                    apply_layout(app, "even-horizontal"); true
+                    let _ = apply_layout(app, "even-horizontal"); true
                 }
                 KeyCode::Char('2') if key.modifiers.contains(KeyModifiers::ALT) => {
-                    apply_layout(app, "even-vertical"); true
+                    let _ = apply_layout(app, "even-vertical"); true
                 }
                 KeyCode::Char('3') if key.modifiers.contains(KeyModifiers::ALT) => {
-                    apply_layout(app, "main-horizontal"); true
+                    let _ = apply_layout(app, "main-horizontal"); true
                 }
                 KeyCode::Char('4') if key.modifiers.contains(KeyModifiers::ALT) => {
-                    apply_layout(app, "main-vertical"); true
+                    let _ = apply_layout(app, "main-vertical"); true
                 }
                 KeyCode::Char('5') if key.modifiers.contains(KeyModifiers::ALT) => {
-                    apply_layout(app, "tiled"); true
+                    let _ = apply_layout(app, "tiled"); true
                 }
                 // --- display pane info (i) ---
                 KeyCode::Char('i') => {
@@ -1346,7 +1346,7 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> io::Result<bool> {
             }
             Ok(false)
         }
-        Mode::PopupMode { ref mut output, ref mut process, close_on_exit, ref mut popup_pane, ref mut scroll_offset, .. } => {
+        Mode::PopupMode { ref mut output, ref mut process, close, ref mut popup_pane, ref mut scroll_offset, .. } => {
             let mut should_close = false;
             let mut exit_status: Option<std::process::ExitStatus> = None;
             
@@ -1388,8 +1388,8 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> io::Result<bool> {
                     _ => {}
                 }
                 // Check if child exited
-                if let Ok(Some(_status)) = pty.child.try_wait() {
-                    if close_on_exit {
+                if let Ok(Some(status)) = pty.child.try_wait() {
+                    if close.closes_on_exit(status.exit_code()) {
                         should_close = true;
                     }
                 }
@@ -1429,14 +1429,14 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> io::Result<bool> {
                 if let Some(ref mut proc) = process {
                     if let Ok(Some(status)) = proc.try_wait() {
                         exit_status = Some(status);
-                        if close_on_exit {
+                        if close.closes_on_exit(status.code().unwrap_or(1) as u32) {
                             should_close = true;
                         }
                     }
                 }
                 
                 if let Some(status) = exit_status {
-                    if !close_on_exit {
+                    if !should_close {
                         output.push_str(&format!("\n[Process exited with status: {}]", status));
                     }
                 }
@@ -2450,18 +2450,98 @@ pub(crate) fn win32_key_record_allowed(host_requested: bool, wanted: bool) -> bo
 ///
 /// Read from the LIVE parser (copy mode swaps a frozen snapshot into `term`),
 /// where `vt100::Screen` records the request from the host's startup output.
-/// Issue #845: see [`win32_key_record_allowed`].
+/// Issue #845: see [`win32_key_record_allowed`].  Issue #1097: see
+/// [`host_parses_win32_input`] for the request that is not the host's.
 #[cfg(windows)]
 pub(crate) fn pane_host_parses_win32_input(p: &crate::types::Pane) -> bool {
-    p.live_parser()
+    let requested = p.live_parser()
         .lock()
         .map(|parser| parser.screen().win32_input_requested())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    host_parses_win32_input(requested, win32_input_host_build(), pane_host_is_supplied())
+}
+
+/// The Windows build [`pane_host_parses_win32_input`] judges the host by.
+/// Unit tests model their host by its output alone, whatever machine runs
+/// them, so there the build is unknown unless a test sets one for its thread.
+///
+/// Asked on every key written to a pane, so it is read once per process: the
+/// build does not change while the server runs, and neither does the
+/// `PSMUX_FAKE_WIN_BUILD` it was started with.
+#[cfg(all(windows, not(test)))]
+fn win32_input_host_build() -> Option<u32> {
+    static BUILD: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *BUILD.get_or_init(crate::ssh_input::windows_build_number)
+}
+#[cfg(all(windows, test))]
+thread_local! {
+    pub(crate) static TEST_WIN32_INPUT_HOST_BUILD: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+#[cfg(all(windows, test))]
+fn win32_input_host_build() -> Option<u32> {
+    TEST_WIN32_INPUT_HOST_BUILD.with(|b| b.get())
+}
+
+/// The first Windows build whose inbox console host can parse win32 input
+/// mode.  Windows 10's inbox conhost (the 19041 code base, 10.0.19041.320 on
+/// 19045) predates the mode: it never asks for it, and it drops a record
+/// written in that form (#845).  Builds from 22000 on keep the stream's word.
+#[cfg(windows)]
+pub(crate) const WIN32_INPUT_INBOX_MIN_BUILD: u32 = 22000;
+
+/// May a `CSI ?9001h` in this pane's output be taken as its console host's?
+///
+/// Issue #1097.  The Windows 10 inbox conhost passes a program's own request
+/// through to psmux unparsed, and at the very start of the stream, where a
+/// host that does parse the mode writes its own: measured on 19045 with a raw
+/// mode node child that asks for it (as Ink based TUIs do on Windows), the
+/// pane's stream began `ESC[?9001h ESC[2J ESC[m ESC[H`, and without that
+/// child `ESC[2J ESC[m ESC[H`.  psmux then wrote the #729 records, which that
+/// host drops, so the child read nothing for Up, F5 or C-Right.  So on that
+/// host the request is never the host's.  A host supplied with
+/// `PSMUX_CONPTY_DIR` (OpenConsole) parses the mode and asks for it itself,
+/// and keeps the stream's word.
+#[cfg(windows)]
+pub(crate) fn host_parses_win32_input(requested: bool, build: Option<u32>, supplied_host: bool) -> bool {
+    requested && !windows10_inbox_host(build, supplied_host)
+}
+
+/// Do this process's panes run under Windows 10's inbox conhost, the host
+/// before build [`WIN32_INPUT_INBOX_MIN_BUILD`] that no `PSMUX_CONPTY_DIR`
+/// replaced?  An unknown build is not taken as one.
+#[cfg(windows)]
+pub(crate) fn windows10_inbox_host(build: Option<u32>, supplied_host: bool) -> bool {
+    !supplied_host && build.is_some_and(|b| b < WIN32_INPUT_INBOX_MIN_BUILD)
 }
 
 /// `LEFT_CTRL_PRESSED` in a console `KEY_EVENT_RECORD`'s control key state.
 #[cfg(windows)]
 pub(crate) const LEFT_CTRL_PRESSED: u32 = 0x0008;
+
+/// The win32 input mode record for Ctrl+<letter>, the form `send-keys
+/// C-<letter>` has written since issue #305: the letter's virtual key, its
+/// control character and `LEFT_CTRL_PRESSED`.  `None` for anything but an
+/// ASCII letter, and for C-c, which keeps the interrupt path (raw 0x03 plus
+/// the interrupt router, #338 and #579).
+///
+/// A typed Ctrl+<letter> takes the same record (see the C- arm of
+/// `send_key_to_active`): the control byte alone is ambiguous to conhost's VT
+/// input parser.  Measured on Windows 11 26200 (conhost 10.0.26100.5074) with a
+/// record reader in the pane, the bytes of C-h, C-i, C-j and C-m arrived as
+/// Ctrl+Backspace, Tab, Ctrl+Enter and Enter (so PSReadLine ran Ctrl+Enter for
+/// a Ctrl+J it had a handler for), while this record arrived as the Ctrl+letter
+/// for all 24 letters.  A VT input reader gets the very same control byte from
+/// the record as from the byte (24 of 24 measured), so it is unaffected.
+#[cfg(windows)]
+pub(crate) fn ctrl_letter_win32_seq(c: char) -> Option<String> {
+    if !c.is_ascii_alphabetic() || c.eq_ignore_ascii_case(&'c') {
+        return None;
+    }
+    let vk = crate::platform::mouse_inject::char_to_vk(c);
+    let scan = crate::platform::mouse_inject::vk_to_scan(vk);
+    let u_char = (c.to_ascii_lowercase() as u16) & 0x1F;
+    Some(win32_input_key_seq(vk, scan, u_char, LEFT_CTRL_PRESSED))
+}
 /// `SHIFT_PRESSED` in a console `KEY_EVENT_RECORD`'s control key state.
 #[cfg(windows)]
 pub(crate) const SHIFT_PRESSED: u32 = 0x0010;
@@ -2524,9 +2604,19 @@ pub(crate) fn ctrl_key_win32_seq(c: char, shift: bool) -> Option<String> {
     }
     let scan = crate::platform::mouse_inject::vk_to_scan(vk);
     let ctrl_state = LEFT_CTRL_PRESSED | if shift { SHIFT_PRESSED } else { 0 };
-    // UnicodeChar 0: a real Ctrl+digit press carries no character, and Far
-    // dispatches on the virtual key.
-    Some(win32_input_key_seq(vk, scan, 0, ctrl_state))
+    Some(win32_input_key_seq(vk, scan, ctrl_digit_record_char(c, shift), ctrl_state))
+}
+
+/// The character a real keyboard puts in the record of Ctrl (+ Shift) + `c`
+/// for the keys [`ctrl_key_win32_seq`] writes.  Measured with ToUnicodeEx on
+/// the US layout (0409): Ctrl+Shift+6 is Ctrl+^ and carries 0x1E, the C0 code
+/// tmux writes for C-^; every other Ctrl+digit and Ctrl+Shift+2 (Ctrl+@, NUL)
+/// carry 0.  Ctrl+Space keeps the 0 it has always been written with.  Far and
+/// PSReadLine dispatch on the virtual key, but a reader that takes the
+/// character saw NUL for Ctrl+^.
+#[cfg(windows)]
+pub(crate) fn ctrl_digit_record_char(c: char, shift: bool) -> u16 {
+    if shift && c == '6' { 0x1E } else { 0 }
 }
 
 /// Deliver Ctrl (+ Shift) + `c` to `p` as a real console key record when `p`
@@ -2565,6 +2655,133 @@ pub(crate) fn write_ctrl_key_as_record(p: &mut crate::types::Pane, c: char, shif
     true
 }
 
+/// The console record (virtual key, character, control key state) that a key
+/// must reach a record reader as on a console host that does not parse win32
+/// input mode, for the keys whose legacy byte that host turns into another key.
+/// `None` for every other key.
+///
+/// Issue #1095.  Such a host (the inbox conhost of Windows 10 19045 never asks
+/// for `CSI ?9001h`) parses tmux's bytes into records itself, and for these
+/// keys it builds the wrong one, measured with a record reader in PSReadLine's
+/// mode (`0x01E4`):
+///
+/// ```text
+///   C-1, C-0        31 / 30      -> a plain 1 / 0, no Ctrl
+///   C-Space         00           -> Ctrl+Shift+2
+///   C-i             09           -> Tab, no Ctrl
+///   C-j             0a           -> Ctrl+Enter
+///   C-m             0d           -> Enter, no Ctrl
+///   C-BSpace        08           -> Ctrl+H
+///   S-Enter         1b 0d        -> Alt+Enter
+/// ```
+///
+/// On a host that does parse win32 input mode these keys already go as a
+/// record ([`write_ctrl_key_as_record`], the `send-keys` C-letter arm and the
+/// Shift+Enter arm of [`write_enter_to_pane`]), and this table gives the same
+/// record those write.
+#[cfg(windows)]
+pub(crate) fn legacy_host_key_record(name: &str) -> Option<(u16, u16, u32)> {
+    if name.trim() != name {
+        return None;
+    }
+    let (code, mods) = crate::config::parse_key_string(name)?;
+    let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+    match code {
+        KeyCode::Char(c) if (mods == KeyModifiers::CONTROL || mods == ctrl_shift)
+            && ctrl_modifier_is_lost_in_vt(c) =>
+        {
+            let vk = crate::platform::mouse_inject::char_to_vk(c);
+            if vk == 0 {
+                return None;
+            }
+            let shift = if mods.contains(KeyModifiers::SHIFT) { SHIFT_PRESSED } else { 0 };
+            Some((vk, ctrl_digit_record_char(c, shift != 0), LEFT_CTRL_PRESSED | shift))
+        }
+        KeyCode::Char(c) if mods == KeyModifiers::CONTROL && legacy_host_misreads_ctrl_letter(c) => {
+            let c = c.to_ascii_lowercase();
+            Some((c.to_ascii_uppercase() as u16, (c as u16) & 0x1F, LEFT_CTRL_PRESSED))
+        }
+        // VK_BACK with the character a real Ctrl+Backspace carries.
+        KeyCode::Backspace if mods == KeyModifiers::CONTROL => Some((0x08, 0x7F, LEFT_CTRL_PRESSED)),
+        KeyCode::Enter if mods == KeyModifiers::SHIFT => Some((0x0D, 0x0D, SHIFT_PRESSED)),
+        _ => None,
+    }
+}
+
+/// The Ctrl+letters whose control byte the inbox conhost of 19045 parses into
+/// another key for a record reader (see [`legacy_host_key_record`]).  Measured
+/// for every letter but C-c: the other 22, C-h among them, arrive as their own
+/// Ctrl+letter.
+#[cfg(windows)]
+fn legacy_host_misreads_ctrl_letter(c: char) -> bool {
+    matches!(c.to_ascii_lowercase(), 'i' | 'j' | 'm')
+}
+
+/// Is this the host measured to misread the legacy byte of the keys in
+/// [`legacy_host_key_record`]: the inbox conhost of a build before
+/// [`WIN32_INPUT_INBOX_MIN_BUILD`]?  Issue #1095.  An unknown build, every
+/// build from Windows 11 on and a host supplied with `PSMUX_CONPTY_DIR` keep
+/// the bytes or records they had, whatever the pane's stream carried.  The
+/// host is the one [`windows10_inbox_host`] names.
+#[cfg(windows)]
+pub(crate) fn legacy_host_misreads_key_bytes(build: Option<u32>, supplied_host: bool) -> bool {
+    windows10_inbox_host(build, supplied_host)
+}
+
+/// Write `rec` ([`legacy_host_key_record`]) straight into `p`'s console with
+/// `WriteConsoleInput`, when `p` reads key records and its host does not parse
+/// win32 input mode.  Returns true when the key was written here, so the caller
+/// skips its legacy byte.
+///
+/// Issue #1095.  This is the channel psmux already uses for the mouse records
+/// of #597 and the paste of #684 on the same host, and a record written there
+/// reaches the reader intact: measured on 19045 with the reader in Far's
+/// (`0x01B8`) and PSReadLine's (`0x01E4`) mode, every key of the table above
+/// arrived with its virtual key and modifiers.
+#[cfg(windows)]
+pub(crate) fn write_key_record_to_console(p: &mut crate::types::Pane, rec: (u16, u16, u32)) -> bool {
+    if !legacy_host_misreads_key_bytes(win32_input_host_build(), pane_host_is_supplied())
+        || pane_host_parses_win32_input(p)
+        || !crate::window_ops::detect_key_record_reader(p)
+    {
+        return false;
+    }
+    if p.child_pid.is_none() {
+        p.child_pid = crate::platform::mouse_inject::get_child_pid(&*p.child);
+    }
+    let Some(pid) = p.child_pid else { return false };
+    let (vk, uchar, ctrl_state) = rec;
+    let ok = crate::platform::mouse_inject::send_key_record(pid, vk, uchar, ctrl_state);
+    crate::debug_log::input_log(
+        "console-key-record",
+        &format!("#1095 vk=0x{:02X} ch=0x{:04X} cs=0x{:X} into the console, pid={} ok={}", vk, uchar, ctrl_state, pid, ok),
+    );
+    ok
+}
+
+/// [`write_key_record_to_console`] for the key `name`, into the pane that
+/// `send_text_to_active` would write to (a focused floating pane first).  The
+/// scriptable `send-keys` arms call it before they write a legacy byte.
+/// Synchronized input keeps the bytes: they go to every pane, and this writes
+/// to one.
+#[cfg(windows)]
+pub fn write_key_record_to_active(app: &mut AppState, name: &str) -> bool {
+    let Some(rec) = legacy_host_key_record(name) else { return false };
+    if app.sync_input || !input_target_accepts_input(app) {
+        return false;
+    }
+    let win = &mut app.windows[app.active_idx];
+    if let Some(fi) = win.floating_focus {
+        if let Some(fp) = win.floating.get_mut(fi) {
+            return write_key_record_to_console(&mut fp.pane, rec);
+        }
+    }
+    match active_pane_mut(&mut win.root, &win.active_path) {
+        Some(p) if !p.dead => write_key_record_to_console(p, rec),
+        _ => false,
+    }
+}
+
 /// Recognize named Enter keys before their modifiers become legacy bytes.
 pub(crate) fn enter_key_modifiers(name: &str) -> Option<KeyModifiers> {
     // Quoted send-keys tokens containing surrounding whitespace are text (#490).
@@ -2599,6 +2816,11 @@ fn write_enter_to_pane(p: &mut Pane, mods: KeyModifiers, xterm: bool) {
             p.win32_input_latched = true;
             crate::debug_log::input_log("enter-record",
                 &format!("Shift+Enter as Win32 record, pid={:?}", p.child_pid));
+            return;
+        }
+        // Issue #1095: a host without win32 input mode makes Alt+Enter of the
+        // legacy ESC CR, so a record reader gets the record itself.
+        if mods == KeyModifiers::SHIFT && write_key_record_to_console(p, (0x0D, 0x0D, SHIFT_PRESSED)) {
             return;
         }
         // Preserve native Ctrl+Enter delivery, including its LF payload (#409).
@@ -2930,10 +3152,19 @@ pub(crate) fn pane_extended_key_bytes(
 
 /// Only a pane reading VT input takes an extended sequence; see
 /// [`pane_extended_key_bytes`].
+///
+/// Issue #1116: nor does any pane under the Windows 10 inbox conhost.  That
+/// host's input parser knows neither `CSI 27;m;k~` nor `CSI k;m u` and drops
+/// both: measured on 19045 with a raw mode node child in mode 2, C-a, M-a,
+/// C-1, S-Enter and C-BSpace all read as nothing, in either format, while
+/// `CSI 1;5D` arrived.  There the legacy bytes are the only ones a program
+/// can read.  A host supplied with `PSMUX_CONPTY_DIR` (OpenConsole) passes
+/// both forms.
 fn pane_takes_extended_bytes(p: &mut crate::types::Pane) -> bool {
     #[cfg(windows)]
     {
-        crate::window_ops::pane_reads_vt_bytes(p)
+        !windows10_inbox_host(win32_input_host_build(), pane_host_is_supplied())
+            && crate::window_ops::pane_reads_vt_bytes(p)
     }
     #[cfg(not(windows))]
     {
@@ -4649,6 +4880,14 @@ pub fn send_key_to_active(app: &mut AppState, k: &str) -> io::Result<()> {
                 &format!("#860 {} as {:?} pid={:?}", k, String::from_utf8_lossy(&bytes), p.child_pid));
             return;
         }
+        // Issue #1095: a key whose legacy byte this pane's host would turn into
+        // another key goes to a record reader as its own record.
+        #[cfg(windows)]
+        if let Some(rec) = legacy_host_key_record(k) {
+            if write_key_record_to_console(p, rec) {
+                return;
+            }
+        }
         use std::io::Write as _;
         match k {
             "tab" => write_key_seq(p, b"\t"),
@@ -4774,6 +5013,25 @@ pub fn send_key_to_active(app: &mut AppState, k: &str) -> io::Result<()> {
                 #[cfg(windows)]
                 if write_ctrl_key_as_record(p, c, false) {
                     return;
+                }
+                // A typed Ctrl+<letter> takes the record `send-keys C-<letter>`
+                // writes (#305), on a host that parses win32 input mode: its
+                // control byte alone reached a record reader as another key for
+                // C-h, C-i, C-j and C-m (see ctrl_letter_win32_seq).  C-c keeps
+                // the byte and the interrupt router below.
+                #[cfg(windows)]
+                if pane_host_parses_win32_input(p) {
+                    if let Some(seq) = ctrl_letter_win32_seq(c) {
+                        let _ = p.writer.write_all(seq.as_bytes());
+                        let _ = p.writer.flush();
+                        // The record latches this ConPTY (#588).
+                        p.win32_input_latched = true;
+                        crate::debug_log::input_log(
+                            "ctrl-record",
+                            &format!("Ctrl+{} as win32 record, pid={:?}", c, p.child_pid),
+                        );
+                        return;
+                    }
                 }
                 // tmux-parity mapping so C-/ -> 0x1f (^_), not the naive '/' & 0x1f
                 // == 0x0f (^O) collision with C-o (issue #226/#394).  Letters keep
@@ -4919,6 +5177,22 @@ pub(crate) mod pane_input_fixture;
 #[path = "../tests-rs/test_enter_delivery.rs"]
 mod tests_enter_delivery;
 
+#[cfg(all(test, windows))]
+#[path = "../tests-rs/test_win10_child_win32_input.rs"]
+mod tests_win10_child_win32_input;
+
+#[cfg(all(test, windows))]
+#[path = "../tests-rs/test_win10_extended_keys.rs"]
+mod tests_win10_extended_keys;
+
+#[cfg(all(test, windows))]
+#[path = "../tests-rs/test_typed_ctrl_letter_record.rs"]
+mod tests_typed_ctrl_letter_record;
+
+#[cfg(all(test, windows))]
+#[path = "../tests-rs/test_ctrl_shift_6_record_char.rs"]
+mod tests_ctrl_shift_6_record_char;
+
 #[cfg(test)]
 #[path = "../tests-rs/test_input.rs"]
 mod tests;
@@ -4970,6 +5244,10 @@ mod tests_issue681_copy_key_table;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue610_ctrl_backspace.rs"]
 mod tests_issue610_ctrl_backspace;
+
+#[cfg(all(test, windows))]
+#[path = "../tests-rs/test_win10_record_reader_keys.rs"]
+mod tests_win10_record_reader_keys;
 
 #[cfg(all(test, windows))]
 #[path = "../tests-rs/test_issue588_win32_input_escape.rs"]

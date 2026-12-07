@@ -145,7 +145,27 @@ try {
         # f4e450dd: the rename-session arm takes its old in-memory rename only
         # when shared::in_shared_server_process() is true; a per session
         # server keeps 2a70181c's rename through its own server.
-        $allowed = @('780c995a src/commands.rs', '21c6f5b6 src/commands.rs', 'f4e450dd src/commands.rs', '295264a5 src/commands.rs')
+        # e97a275e (round 21): new-session -t and kill-session -g. The commands.rs
+        # and connection.rs arms ask shared:: first, which returns at its first
+        # check (IN_SHARED_SERVER) in a per session server; main.rs sends the
+        # same kill-session line as before unless -g is given under the shared
+        # switch (unit test the_cli_line_is_masters_without_g_and_under_the_default_mode),
+        # and its list-keys positional keeps the first key name as before.
+        # 4c83608d (round 21): source-file. config::parse_config_line calls
+        # shared::note_config_line on each line it applies, which returns at
+        # its first check (IN_SHARED_SERVER) in a per session server (unit
+        # test outside_the_shared_server_a_parse_notes_nothing).
+        # d4f36563 (round 22): rename-session. Only the body of the
+        # in_shared_server_process() branch of the commands.rs rename arm
+        # changes (the line goes to the listener, as the default branch
+        # sends it); a per session server never enters that branch.
+        # 86e1a2dc (round 23): the CLI join-pane. shared::cli_join_in_process
+        # returns None unless a live shared marker and both sessions' pid
+        # files name the same server, and with None main.rs takes the old
+        # branch unchanged (unit test outside_a_shared_server_the_cli_join_is_left_alone).
+        $allowed = @('780c995a src/commands.rs', '21c6f5b6 src/commands.rs', 'f4e450dd src/commands.rs', '295264a5 src/commands.rs',
+            'e97a275e src/commands.rs', 'e97a275e src/server/connection.rs', 'e97a275e src/main.rs', '4c83608d src/config.rs',
+            'd4f36563 src/commands.rs', '86e1a2dc src/main.rs')
         $outside = @()
         foreach ($c in $commits) {
             $outside += @(git -C $repo diff-tree --no-commit-id --name-only -r $c -- src ':!src/server/shared' | ForEach-Object { "$($c.Substring(0, 8)) $_" } | Where-Object { $allowed -notcontains $_ })
@@ -254,11 +274,13 @@ try {
     Write-Host "      per-session: $(($perLine -replace "`n", '\n'))   shared: $(($shLine -replace "`n", '\n'))"
     Check ($perLine -ceq "OK`nERROR: unknown command: bogus`n") "per session reply to an unknown command in a list" ($perLine -replace "`n", '\n')
     Check ($shLine -ceq $perLine) "shared reply is byte for byte the same" ($shLine -replace "`n", '\n')
-    # rotate-window runs in shared mode since 3b2d300e; break-pane still does not.
-    $sh2 = Tcp-Raw $ctx 'A' @('break-pane')
-    Check ($sh2 -ceq "OK`nERROR: unknown command: break-pane`n") "a command step 2 does not run gets the same shape" ($sh2 -replace "`n", '\n')
-    $sh3 = Tcp-Raw $ctx 'A' @('TARGET A:0', 'join-pane -s B:0')
-    Check ($sh3 -ceq "OK`nERROR: unknown command: join-pane`n") "also behind a TARGET line" ($sh3 -replace "`n", '\n')
+    # rotate-window runs in shared mode since 3b2d300e, break-pane since #798
+    # round 22, a join-pane from session B since round 23 (stage 2);
+    # link-window still does not.
+    $sh2 = Tcp-Raw $ctx 'A' @('link-window')
+    Check ($sh2 -ceq "OK`nERROR: unknown command: link-window`n") "a command step 2 does not run gets the same shape" ($sh2 -replace "`n", '\n')
+    $sh3 = Tcp-Raw $ctx 'A' @('TARGET A:0', 'link-window -s B:0')
+    Check ($sh3 -ceq "OK`nERROR: unknown command: link-window`n") "also behind a TARGET line" ($sh3 -replace "`n", '\n')
     $rp = Run $pctx '<unset>' @('bogus'); $rs = S $ctx @('bogus')
     Check ($rp.Code -eq $rs.Code -and $rp.Out -eq $rs.Out) "CLI: an unknown command exits the same in both modes ($($rp.Code))" "$($rp.Out) / $($rs.Out)"
     $rp = Run $pctx '<unset>' @('display-message', '-p', '-t', 'P', 'x', ';', 'bogus'); $rs = S $ctx @('display-message', '-p', '-t', 'A', 'x', ';', 'bogus')
@@ -373,7 +395,7 @@ try {
     Check (-not (Test-Path (Join-Path $ctx.Dir "$($ctx.Ns)__B.port"))) "B's registry files are gone"
     Check (@(Server-Procs $ctx.Ns).Count -eq 1 -and (Server-Procs $ctx.Ns)[0].ProcessId -eq $spid) "the same one process still runs"
     S $ctx @('send-keys', '-t', 'C:0', 'Write-Output AFTER-KILL', 'Enter') | Out-Null
-    Check (Wait-Until { (Capture $ctx 'C:0') -match 'AFTER-KILL' } 10000) "C still works after B was killed"
+    Check (Wait-Until { (Capture $ctx 'C:0') -match '(?m)^AFTER-KILL' } 10000) "C still works after B was killed"
     foreach ($s in 'A', 'C') { S $ctx @('kill-session', '-t', $s) | Out-Null }
     Check (@(Server-Procs $ctx.Ns).Count -eq 1) "D alone keeps the server up"
     S $ctx @('kill-session', '-t', 'D') | Out-Null
@@ -477,6 +499,11 @@ try {
     foreach ($c in $ch, $cj) { try { $c.W.WriteLine("client-detach"); $c.W.Flush() } catch {}; $c.T.Close() }
 
     # e3a0498c: C-Space reaches a pane in extended key mode 2 as CSI 27;5;32~.
+    # Windows 10 (a build before 22000, the inbox conhost): that host holds a
+    # request written on its own, so the recorder writes text after it, and it
+    # drops the extended forms, so psmux writes the legacy bytes there (#1116).
+    # It hands a VT reader no NUL either, so C-a stands in for C-Space.
+    $win10 = [Environment]::OSVersion.Version.Build -lt 22000 -and -not $env:PSMUX_CONPTY_DIR
     $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
     if (-not (Test-Path $csc)) { $csc = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) "csc.exe" }
     $REC = Join-Path $ROOT "rec860.exe"
@@ -484,19 +511,23 @@ try {
     if (Test-Path $REC) {
         S $k @('set', '-g', 'extended-keys', 'on') | Out-Null
         $log = Join-Path $ROOT "rec798.txt"
-        S $k @('new-window', '-t', 'J', '--', $REC, 'vt', $log, '\e[>4;2m') | Out-Null
+        S $k @('new-window', '-t', 'J', '--', $REC, 'vt', $log, $(if ($win10) { '\e[>4;2mready' } else { '\e[>4;2m' })) | Out-Null
         $null = Wait-Until { (Get-Content $log -EA SilentlyContinue) -match 'READY' } 10000
         Start-Sleep -Milliseconds 700
         Check ((S $k @('display-message', '-p', '-t', 'J', '#{pane_key_mode}')).Out -eq 'Ext 2') "the recorder pane is in extended key mode 2"
-        foreach ($key in '|', 'C-Space', '|') { S $k @('send-keys', '-t', 'J', $key) | Out-Null; Start-Sleep -Milliseconds 150 }
+        foreach ($key in '|', $(if ($win10) { 'C-a' } else { 'C-Space' }), '|') { S $k @('send-keys', '-t', 'J', $key) | Out-Null; Start-Sleep -Milliseconds 150 }
         Start-Sleep -Milliseconds 800
         $bytes = @()
         foreach ($l in (Get-Content $log -EA SilentlyContinue)) {
             if ($l -match '^BYTES .*hex=\[ ([0-9A-Fa-f ]+) \]') { $bytes += ($Matches[1].Trim() -split '\s+') }
         }
         $stream = ($bytes -join ' ').ToUpper()
-        $want = '7C 1B 5B 32 37 3B 35 3B 33 32 7E 7C'
-        Check ($stream -match [regex]::Escape($want)) "send-keys C-Space reaches it as CSI 27;5;32~ (e3a0498c)" "[$stream]"
+        if ($win10) {
+            Check ($stream -match [regex]::Escape('7C 01 7C')) "send-keys C-a reaches it as the legacy 01 on this host (#1116)" "[$stream]"
+        } else {
+            $want = '7C 1B 5B 32 37 3B 35 3B 33 32 7E 7C'
+            Check ($stream -match [regex]::Escape($want)) "send-keys C-Space reaches it as CSI 27;5;32~ (e3a0498c)" "[$stream]"
+        }
     } else {
         Fail "could not build tests\rec860.cs for the extended keys check"
     }

@@ -484,10 +484,220 @@ pub(crate) fn pane_wants_bare_motion(pane: &Pane) -> bool {
     }
 }
 
+/// Does any pane of this window, tiled or floating, want all motion tracking
+/// (DECSET 1003)?  The client asks the outer terminal for 1003 over SSH only
+/// while this is true, and for button tracking (1002) otherwise (issue #1139).
+/// tmux decides the same way in `server_client_reset_state`: it walks the
+/// window's panes and sets `MODE_MOUSE_ALL` when one has it, else
+/// `MODE_MOUSE_BUTTON`.
+pub(crate) fn window_wants_all_motion(win: Option<&crate::types::Window>) -> bool {
+    let Some(win) = win else { return false };
+    let mut any = false;
+    crate::tree::for_each_pane(&win.root, &mut |p| {
+        if !any && pane_wants_bare_motion(p) {
+            any = true;
+        }
+    });
+    any || win.floating.iter().any(|f| pane_wants_bare_motion(&f.pane))
+}
+
 /// The mouse-mode half of `pane_wants_bare_motion`, split out so the tmux rule
 /// itself can be asserted without building a live pane (#604).
 pub(crate) fn mode_reports_bare_motion(mode: vt100::MouseProtocolMode) -> bool {
     mode == vt100::MouseProtocolMode::AnyMotion
+}
+
+/// On a build below `CONPTY_MOUSE_MIN_BUILD`, has the pane's program asked for
+/// the mouse the Win32 way: `ENABLE_MOUSE_INPUT` on, line input and echo off
+/// (`detect_record_reader`)?  Issue #1089.
+///
+/// On 22523 and above psmux never needs this.  When a program sets
+/// `ENABLE_MOUSE_INPUT` there, the console host publishes it upstream as
+/// `ESC[?1003;1006h`, so the program arrives at the three gates above with a
+/// mouse protocol of its own (measured on 26300: a record reader in `0x01B0`
+/// shows `mouse_any_flag` 1, `mouse_all_flag` 1 and `mouse_sgr_flag` 1).  The
+/// Windows 10 inbox host (19045, conhost 10.0.19041) publishes nothing: not
+/// that, not a program's own DECSET and not `?1049h`.  So a record reader
+/// there failed every gate.  The wheel went to copy mode, and clicks, drags
+/// and motion went nowhere, although the record channel that #597 widened
+/// for these builds delivers them (measured on 19045 with `@mouse-force on`:
+/// 3 notches, 3 wheel records).
+///
+/// The console mode is the Windows form of tmux's `s->mode & ALL_MOUSE_MODES`
+/// (input-keys.c:805): the program's own statement that it reads the mouse.
+/// Measured on 19045 and 26300 alike, nothing a shell or a VT program does
+/// matches it: a pwsh, Windows PowerShell or cmd prompt reads in `0x01E4` or
+/// `0x01E7`, `Read-Host` in `0x01E7`, `[Console]::ReadKey` in `0x01F7`, node
+/// in raw mode and nvim in `0x0208`.  A record reader (Far Manager `0x01B8`,
+/// vim `0x01B8`, crossterm `0x0098`) does.  It is taken as asking for every
+/// event, as `?1003;1006h` is on the newer hosts.  One program that reads no
+/// mouse matches it too: `more.com` waits in `0x01F0`.  The wheel over it
+/// asks `foreground_is_legacy_pager` first.
+///
+/// The query costs an AttachConsole round trip (0.22 ms on average and 1 ms
+/// at worst over 500 calls on 19045),
+/// cached by `console_input_mode`, and only these builds make it.  A "yes" is
+/// kept for that cache's 2 seconds.  A "no" is kept for 100 ms here
+/// (`RECORD_READER_NO_TTL`): a program sets its mode as it starts, and a "no"
+/// taken at the shell prompt a moment before would otherwise hold the
+/// program's first wheel notch for psmux (measured on 19045: a suite that
+/// turned the wheel as soon as its record reader was up got copy mode with
+/// the 2 second "no").
+fn legacy_record_reader(pane: &mut Pane) -> bool {
+    legacy_record_reader_within(pane, RECORD_READER_NO_TTL)
+}
+
+/// How long a mouse event trusts a cached "not a record reader".  Pointer
+/// motion comes at the pointer's sampling rate, so this bounds the queries
+/// while it moves over a shell.
+const RECORD_READER_NO_TTL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// `legacy_record_reader`, trusting a cached "no" for `no_ttl` only.
+fn legacy_record_reader_within(pane: &mut Pane, no_ttl: std::time::Duration) -> bool {
+    if !crate::ssh_input::conpty_needs_mouse_record_bypass() {
+        return false;
+    }
+    if let Some((ts, mode)) = pane.mouse_input_cache {
+        if !mode.is_some_and(mode_is_deliberate_record_reader) && ts.elapsed() >= no_ttl {
+            pane.mouse_input_cache = None;
+        }
+    }
+    detect_record_reader(pane)
+}
+
+/// Should this frame mark a record reader's leaf as `wants_mouse`?  The
+/// client reads that flag on a left press to decide whether the drag that
+/// follows is the program's or psmux's own selection, so without it a record
+/// reader on these builds got the press and lost the drag.  Only with the
+/// mouse on and below `CONPTY_MOUSE_MIN_BUILD`, and taken once per frame, so a
+/// frame on a newer build asks nothing more than before.
+pub(crate) fn frame_marks_record_readers(app: &AppState) -> bool {
+    app.mouse_enabled && crate::ssh_input::conpty_needs_mouse_record_bypass()
+}
+
+/// How long a frame trusts the active pane's cached "not a record reader".
+const FRAME_READER_NO_TTL: std::time::Duration = std::time::Duration::from_millis(30);
+
+/// Set only by `leaf_record_reader`, so only below `CONPTY_MOUSE_MIN_BUILD`
+/// with the mouse on; on every other host the server loop reads one false
+/// atomic per iteration and nothing else.
+#[cfg(not(test))]
+static READER_RECHECK_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(not(test))]
+static READER_RECHECK_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+// In the unit tests the recheck is per thread. It is process wide in psmux
+// (the layout can be built off the server loop's thread), but the tests run
+// in parallel in one process: a test that serializes a layout while another
+// holds PSMUX_FAKE_WIN_BUILD=19045 (an env var every thread sees) scheduled a
+// recheck that the other's `take_reader_recheck_due` then took as its own.
+// Each test calls both functions on its own thread, so per thread state
+// keeps what it checks and nothing else.
+#[cfg(test)]
+thread_local! {
+    static READER_RECHECK_PENDING: std::sync::atomic::AtomicBool = const { std::sync::atomic::AtomicBool::new(false) };
+    static READER_RECHECK_AT: Mutex<Option<std::time::Instant>> = const { Mutex::new(None) };
+}
+
+/// Runs `f` on the recheck state: the statics, or this thread's copy in tests.
+fn with_reader_recheck<R>(f: impl FnOnce(&std::sync::atomic::AtomicBool, &Mutex<Option<std::time::Instant>>) -> R) -> R {
+    #[cfg(not(test))]
+    { f(&READER_RECHECK_PENDING, &READER_RECHECK_AT) }
+    #[cfg(test)]
+    { READER_RECHECK_PENDING.with(|pending| READER_RECHECK_AT.with(|at| f(pending, at))) }
+}
+
+fn schedule_reader_recheck(at: std::time::Instant) {
+    with_reader_recheck(|pending, slot| {
+        if let Ok(mut slot) = slot.lock() {
+            *slot = Some(slot.map_or(at, |old| old.min(at)));
+            pending.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    })
+}
+
+/// Does a frame that used a cached "no" for the active pane's record reader
+/// mark now need rebuilding?  The server loop asks once per iteration and
+/// marks its state dirty on a yes, so the next frame queries the console
+/// again (see `leaf_record_reader`).  True once per scheduled recheck.
+pub(crate) fn take_reader_recheck_due() -> bool {
+    use std::sync::atomic::Ordering;
+    with_reader_recheck(|pending, slot| {
+        if !pending.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Ok(mut slot) = slot.lock() else { return false };
+        match *slot {
+            Some(at) if std::time::Instant::now() >= at => {
+                *slot = None;
+                pending.store(false, Ordering::Relaxed);
+                true
+            }
+            Some(_) => false,
+            None => {
+                pending.store(false, Ordering::Relaxed);
+                false
+            }
+        }
+    })
+}
+
+/// The leaf half of `frame_marks_record_readers`.  Only the active pane asks
+/// its console.  The server builds a frame only when something changed, so
+/// the frame that carries a program's first screen must not keep the shell
+/// prompt's "no" for long: a program that drew and then waited would keep it
+/// until the next frame (measured on 19045: the #597 drag started right after
+/// its record reader came up stayed psmux's selection).
+///
+/// It does not query on every frame either.  The server pushes a frame per
+/// pty batch, and a pane printing fast asked its console about a thousand
+/// times a second (4160 queries in a 4.4 s burst, each an AttachConsole
+/// round trip on the server's main loop).  So a "no" younger than
+/// `FRAME_READER_NO_TTL` is used as it is, and the frame asks the server loop
+/// for one more frame once that "no" is stale (`take_reader_recheck_due`),
+/// which queries again.  The last frame before a pane goes quiet is therefore
+/// corrected within that TTL plus one loop tick, and a burst asks at most
+/// about 30 times a second.  A "no" this frame has just queried needs no
+/// recheck, so an idle prompt builds no extra frames.  A "yes" is kept for 2
+/// seconds.  Any other leaf takes the last answer its pane had, without a
+/// query.  A press on another pane makes it active, so it is asked for the
+/// frame after.
+pub(crate) fn leaf_record_reader(pane: &mut Pane, marks: bool, active: bool) -> bool {
+    if !marks {
+        return false;
+    }
+    if active {
+        let before = pane.mouse_input_cache.map(|(ts, _)| ts);
+        let yes = legacy_record_reader_within(pane, FRAME_READER_NO_TTL);
+        if !yes {
+            if let Some((ts, _)) = pane.mouse_input_cache {
+                if before == Some(ts) {
+                    schedule_reader_recheck(ts + FRAME_READER_NO_TTL);
+                }
+            }
+        }
+        return yes;
+    }
+    pane.mouse_input_cache
+        .is_some_and(|(_, mode)| mode.is_some_and(mode_is_deliberate_record_reader))
+}
+
+/// `pane_wheel_forward`, plus a record reader on a build whose host never
+/// publishes one (`legacy_record_reader`).
+pub(crate) fn pane_takes_wheel(pane: &mut Pane) -> bool {
+    pane_wheel_forward(pane) || legacy_record_reader(pane)
+}
+
+/// `pane_wants_click`, plus a record reader on a build whose host never
+/// publishes one (`legacy_record_reader`).
+pub(crate) fn pane_takes_click(pane: &mut Pane) -> bool {
+    pane_wants_click(pane) || legacy_record_reader(pane)
+}
+
+/// `pane_wants_bare_motion`, plus a record reader on a build whose host never
+/// publishes one (`legacy_record_reader`).
+pub(crate) fn pane_takes_bare_motion(pane: &mut Pane) -> bool {
+    pane_wants_bare_motion(pane) || legacy_record_reader(pane)
 }
 
 /// Is this client mouse event a bare pointer move that nothing will act on?
@@ -849,6 +1059,46 @@ fn scroll_foreground_classify(pane: &mut Pane) -> (bool, Option<String>) {
     (non_shell, name)
 }
 
+/// Is the pane's foreground program `more.com`, which takes a wheel notch
+/// down as three Enters (`handle_pane_scroll`)?
+///
+/// `more.com` is a DOS-heritage getch()-style reader that parses no ANSI
+/// escape sequences at all, so arrow keys are a silent no-op for it, proven
+/// by direct keystroke testing (Enter advances one line, Space one page,
+/// arrows do nothing).  It reads no mouse records either.
+///
+/// It must be asked before `legacy_record_reader` decides the wheel.
+/// `more.com` turns line input and echo off to read single keys and leaves
+/// the `ENABLE_MOUSE_INPUT` of the inherited default on: measured on 19045,
+/// it waits in `0x01F0`, which `mode_is_deliberate_record_reader` calls a
+/// record reader.  Below build 22523 that check gave it every notch as a
+/// mouse record, which it ignored, so the wheel neither advanced it nor
+/// entered copy mode (Line 1 stayed on top after 5 notches down, against
+/// Line 16 before the check was added in 84e31b5b).
+///
+/// The foreground is gated on a *confirmed* `Some(false)` from the
+/// process-identity check in platform::process_info::foreground_is_shell
+/// (the same tri-state helper Ctrl+C routing uses for issue #381/#285),
+/// never on `None` (probe failure) or `Some(true)` (confirmed shell).  This
+/// deliberately avoids content-based fullscreen heuristics, which
+/// misclassify a normal shell whose screen happens to be full (prompt at the
+/// bottom) as a TUI app, which is exactly the false positive #360 fixed for
+/// copy-mode entry.  Process identity has no such ambiguity: a real shell
+/// binary is never misreported as "not a shell".  The exe-name check is
+/// similarly precise (an exact allowlist, not a guess), so Enter is only ever
+/// forwarded to the one program confirmed to want it, never to an arbitrary
+/// non-shell foreground, where an unsolicited Enter could submit a
+/// REPL/confirmation prompt the user didn't intend to trigger.
+///
+/// `get_foreground_process_name` returns the exe stem without extension
+/// (e.g. "more" for more.com/more.exe), matching how `is_shell_exe`'s own
+/// allowlist ("pwsh", "cmd", ...) is written, verified directly via
+/// PSMUX_MOUSE_DEBUG against a live `more.com` child (fg_name=Some("more")).
+fn foreground_is_legacy_pager(pane: &mut Pane) -> bool {
+    let (non_shell_fg, fg_name) = scroll_foreground_classify(pane);
+    non_shell_fg && fg_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("more"))
+}
+
 /// Helper: inject SGR mouse via WriteConsoleInputW KEY_EVENT records.
 ///
 /// Used ONLY for WSL/SSH bridge children where the PTY pipe doesn't reach
@@ -952,13 +1202,38 @@ pub(crate) fn hwheel_record(btn: u8) -> Option<(u32, u32)> {
 /// delta 128 from the host and 5 with delta 120 from psmux.
 ///
 /// Only the vertical wheel: the host converts no SGR 66/67, so the horizontal
-/// record (MOUSE_HWHEELED) is the only copy. Below the build the pipe report
-/// never arrives (#597), and an unknown VTI or console mode keeps the record,
-/// as before.
+/// record (MOUSE_HWHEELED) is the only copy. Below the build the inbox host
+/// never delivers the pipe report (#597), and an unknown VTI or console mode
+/// keeps the record, as before. `legacy_build` is
+/// `ssh_input::pane_host_drops_mouse_report`, so a pane on the OpenConsole of
+/// `PSMUX_CONPTY_DIR`, which converts the report on any build, is not legacy.
 pub(crate) fn wheel_record_is_duplicate(event_flags: u32, legacy_build: bool, vti_on: Option<bool>, console_mode: Option<u32>) -> bool {
     event_flags & mouse_inject::MOUSE_WHEELED != 0
         && !legacy_build
-        && vti_on == Some(false)
+        && host_converts_report(vti_on, console_mode)
+}
+
+/// Would the #597 record for a press, release, drag or motion be a SECOND
+/// copy? (#1092)
+///
+/// Those records go in only on a build below CONPTY_MOUSE_MIN_BUILD
+/// (`record_bypass_applies`), where the inbox conhost drops the pipe report.
+/// A pane on the OpenConsole of `PSMUX_CONPTY_DIR` does not drop it, and with
+/// the app's VT input off that host makes the record itself, as it does for
+/// the wheel above: measured on 19045 with OpenConsole 1.24, a record reader
+/// got 1 click as 2 presses and 2 releases, and 1 drag of 8 steps as 2
+/// presses and 16 moves. With VT input on (Bubble Tea) the host passes the
+/// report on as text, and the record is the app's only copy.
+pub(crate) fn mouse_record_is_duplicate(event_flags: u32, host_drops_report: bool, vti_on: Option<bool>, console_mode: Option<u32>) -> bool {
+    event_flags & WHEEL_FLAGS == 0
+        && !host_drops_report
+        && host_converts_report(vti_on, console_mode)
+}
+
+/// With the app's VT input off and mouse input on, the console host turns the
+/// pipe's SGR report into a record by itself. Unknown state keeps the record.
+fn host_converts_report(vti_on: Option<bool>, console_mode: Option<u32>) -> bool {
+    vti_on == Some(false)
         && console_mode.map_or(false, |m| m & ENABLE_MOUSE_INPUT != 0 && m & ENABLE_VIRTUAL_TERMINAL_INPUT == 0)
 }
 
@@ -1167,13 +1442,16 @@ pub(crate) fn inject_mouse_combined(pane: &mut Pane, col: i16, row: i16, vt_butt
         // tmux parity: tmux writes SGR bytes and has no record channel at
         // all.  The MOUSE_EVENT bypass is a Windows only extension that
         // exists because conhost sits between psmux and the pane child.
-        if record_bypass_applies(_event_flags) && wheel_record_is_duplicate(
-            _event_flags,
-            crate::ssh_input::conpty_needs_mouse_record_bypass(),
-            pane.vti_mode_cache.map(|(_, on)| on),
-            console_input_mode(pane),
-        ) {
-            mouse_log("  -> Win32 MOUSE_EVENT NOT injected: VTI is off and mouse input is on, so the                        console host already turned the pipe report into a wheel record (double notch fix)");
+        let duplicate = record_bypass_applies(_event_flags) && {
+            let drops = crate::ssh_input::pane_host_drops_mouse_report();
+            let vti = pane.vti_mode_cache.map(|(_, on)| on);
+            let mode = console_input_mode(pane);
+            wheel_record_is_duplicate(_event_flags, drops, vti, mode)
+                || mouse_record_is_duplicate(_event_flags, drops, vti, mode)
+        };
+        if duplicate {
+            mouse_log("  -> Win32 MOUSE_EVENT NOT injected: VTI is off and mouse input is on, so the \
+                       console host already turned the pipe report into a record (double event fix)");
         } else if record_bypass_applies(_event_flags) {
             let reason = if _event_flags & WHEEL_FLAGS != 0 {
                 "wheel, fixes #277"
@@ -1262,30 +1540,27 @@ pub fn remote_mouse_down(app: &mut AppState, x: u16, y: u16) {
         return;
     }
 
-    // Floating panes sit above the tiled layout: a click inside a float grabs
-    // it (tmux moves/resizes floats by dragging) and gives it focus. The
-    // bottom-right edge starts a resize; the body starts a move.
-    {
-        let ox = app.last_window_area.x;
-        let oy = app.last_window_area.y;
-        let hit = {
-            let win = &app.windows[app.active_idx];
-            win.floating.iter().enumerate().rev().find_map(|(i, fp)| {
-                let x0 = ox + fp.x; let y0 = oy + fp.y;
-                if x >= x0 && x < x0 + fp.w && y >= y0 && y < y0 + fp.h {
-                    Some((i, x0, y0, fp.w, fp.h))
-                } else { None }
-            })
-        };
-        if let Some((i, x0, y0, w, h)) = hit {
-            let on_edge = x >= x0 + w.saturating_sub(1) || y >= y0 + h.saturating_sub(1);
-            let mode = if on_edge {
-                crate::types::FloatDragMode::Resize
-            } else {
-                crate::types::FloatDragMode::Move { dx: x - x0, dy: y - y0 }
-            };
-            app.windows[app.active_idx].floating_focus = Some(i);
-            app.float_drag = Some(crate::types::FloatDrag { index: i, mode });
+    // Floating panes sit above the tiled layout, so they are hit first, front
+    // one first (tmux window_get_active_at, window.c). A press on one makes it
+    // the active pane and brings it to the front (tmux MouseDown1Border and
+    // MouseDown1Pane both start with `select-pane -t=`); on its border it
+    // also starts a border drag (MouseDrag1Border, `resize-pane -M`). The
+    // client sends a press inside a float as `pane-mouse` instead, so its
+    // program gets it; this covers a raw `mouse-down`.
+    if x >= app.last_window_area.x && y >= app.last_window_area.y {
+        let area = app.last_window_area;
+        let (px, py) = (x - area.x, y - area.y);
+        let win = &mut app.windows[app.active_idx];
+        let hit = win.floating.iter().enumerate().rev().find_map(|(i, fp)| {
+            let rect = crate::floating::screen_rect(fp.x, fp.y, fp.w, fp.h, area.width, area.height)?;
+            crate::floating::hit(rect, fp.border != "none", px, py).map(|h| (i, h))
+        });
+        if let Some((i, h)) = hit {
+            let i = crate::tree::raise_floating(win, i);
+            win.floating_focus = Some(i);
+            let id = win.floating[i].id;
+            app.float_drag = (h == crate::floating::FloatHit::Border)
+                .then_some(crate::types::FloatDrag { id, last: (px, py) });
             return;
         }
     }
@@ -1348,7 +1623,7 @@ pub fn remote_mouse_down(app: &mut AppState, x: u16, y: u16) {
             let (col, row) = label.cell_0based(area, x, y);
             let win_name = win.name.clone();
             if let Some(active) = active_pane_mut(&mut win.root, &win.active_path) {
-                if pane_wants_click(active) {
+                if pane_takes_click(active) {
                     inject_mouse_combined(active, col, row, 0, true,
                         mouse_inject::FROM_LEFT_1ST_BUTTON_PRESSED, 0, &win_name);
                 }
@@ -1363,29 +1638,27 @@ pub fn remote_mouse_drag(app: &mut AppState, x: u16, y: u16) {
     // brought back through (see `CopyGutter`).
     let gutter = CopyGutter::snapshot(app);
 
-    // A floating-pane drag moves or resizes the grabbed float, following the
-    // cursor. Runs before any tiled handling and short-circuits it.
+    // A floating pane's border drag (see `remote_mouse_down`) moves or
+    // resizes it, one step per motion as tmux does (`floating::drag_step`).
+    // Runs before any tiled handling and short-circuits it.
     if let Some(fd) = app.float_drag {
-        let ox = app.last_window_area.x;
-        let oy = app.last_window_area.y;
-        let win_w = app.last_window_area.width.max(10);
-        let win_h = app.last_window_area.height.max(10);
+        let area = app.last_window_area;
+        let (px, py) = (x.saturating_sub(area.x), y.saturating_sub(area.y));
         let win = &mut app.windows[app.active_idx];
-        if let Some(fp) = win.floating.get_mut(fd.index) {
-            match fd.mode {
-                crate::types::FloatDragMode::Move { dx, dy } => {
-                    let nx = x.saturating_sub(ox).saturating_sub(dx);
-                    let ny = y.saturating_sub(oy).saturating_sub(dy);
-                    let (cx, cy) = crate::floating::clamp_into(nx, ny, fp.w, fp.h, win_w, win_h);
-                    fp.x = cx; fp.y = cy;
-                }
-                crate::types::FloatDragMode::Resize => {
-                    let x0 = ox + fp.x;
-                    let y0 = oy + fp.y;
-                    fp.w = (x.saturating_sub(x0) + 1).max(3).min(win_w);
-                    fp.h = (y.saturating_sub(y0) + 1).max(3).min(win_h);
-                    let (cx, cy) = crate::floating::clamp_into(fp.x, fp.y, fp.w, fp.h, win_w, win_h);
-                    fp.x = cx; fp.y = cy;
+        if let Some(fp) = win.floating.iter_mut().find(|fp| fp.id == fd.id) {
+            // From where it is drawn, so the step starts from the border the
+            // pointer holds.
+            if let Some((fx, fy, fw, fh)) = crate::floating::screen_rect(fp.x, fp.y, fp.w, fp.h, area.width, area.height) {
+                let g = crate::floating::Geom::from_outer(fx, fy, fw, fh);
+                let last = (fd.last.0 as i32, fd.last.1 as i32);
+                if let Some(new) = crate::floating::drag_step(g, last, (px as i32, py as i32)) {
+                    let (nx, ny, nw, nh) = crate::floating::fit_outer(g, new, area.width, area.height);
+                    fp.x = nx;
+                    fp.y = ny;
+                    fp.w = nw;
+                    fp.h = nh;
+                    // Placed by hand now, so a terminal resize keeps it.
+                    fp.position = None;
                     let inner_h = fp.h.saturating_sub(2).max(1);
                     let inner_w = fp.w.saturating_sub(2).max(1);
                     if fp.pane.last_rows != inner_h || fp.pane.last_cols != inner_w {
@@ -1397,6 +1670,7 @@ pub fn remote_mouse_drag(app: &mut AppState, x: u16, y: u16) {
                 }
             }
         }
+        app.float_drag = Some(crate::types::FloatDrag { last: (px, py), ..fd });
         return;
     }
 
@@ -1436,10 +1710,10 @@ pub fn remote_mouse_drag(app: &mut AppState, x: u16, y: u16) {
             // row scrolls the view so the selection continues into scrollback.
             if y <= area.y {
                 app.copy_mouse_down_cell = None;
-                scroll_copy_up(app, 1);
+                crate::copy_mode::scroll_copy_view(app, 1, true);
             } else if y + 1 >= area.y + area.height {
                 app.copy_mouse_down_cell = None;
-                scroll_copy_down(app, 1);
+                crate::copy_mode::scroll_copy_view(app, 1, false);
             }
         }
         return;
@@ -1453,7 +1727,7 @@ pub fn remote_mouse_drag(app: &mut AppState, x: u16, y: u16) {
             let (col, row) = label.cell_0based(area, x, y);
             let win_name = win.name.clone();
             if let Some(active) = active_pane_mut(&mut win.root, &win.active_path) {
-                if pane_wants_click(active) {
+                if pane_takes_click(active) {
                     inject_mouse_combined(active, col, row, 32, true,
                         mouse_inject::FROM_LEFT_1ST_BUTTON_PRESSED, mouse_inject::MOUSE_MOVED, &win_name);
                 }
@@ -1563,7 +1837,7 @@ pub fn remote_mouse_up(app: &mut AppState, x: u16, y: u16) {
         let (col, row) = label.cell_0based(area, x, y);
         let win_name = win.name.clone();
         if let Some(active) = active_pane_mut(&mut win.root, &win.active_path) {
-            if pane_wants_click(active) {
+            if pane_takes_click(active) {
                 inject_mouse_combined(active, col, row, 0, false,
                     0, 0, &win_name);
             }
@@ -1582,7 +1856,7 @@ pub fn remote_mouse_button(app: &mut AppState, x: u16, y: u16, button: u8, press
         let (col, row) = label.cell_0based(area, x, y);
         let win_name = win.name.clone();
         if let Some(active) = active_pane_mut(&mut win.root, &win.active_path) {
-            if pane_wants_click(active) {
+            if pane_takes_click(active) {
                 let sgr_btn = match button {
                     1 => 1u8, // middle
                     2 => 2u8, // right
@@ -1643,7 +1917,7 @@ pub fn remote_mouse_motion(app: &mut AppState, x: u16, y: u16) -> bool {
         let (col, row) = label.cell_0based(area, x, y);
         let win_name = win.name.clone();
         if let Some(active) = active_pane_mut(&mut win.root, &win.active_path) {
-            if pane_wants_bare_motion(active) {
+            if pane_takes_bare_motion(active) {
                 inject_mouse_combined(active, col, row, 35, true,
                     0, mouse_inject::MOUSE_MOVED, &win_name);
                 return true;
@@ -1769,8 +2043,8 @@ fn remote_scroll_wheel(app: &mut AppState, x: u16, y: u16, up: bool) {
                 .map(|(_, area)| *area);
         }
 
-        let alt = active_pane(&win.root, &win.active_path)
-            .map_or(false, |p| pane_wheel_forward(p));
+        let alt = active_pane_mut(&mut win.root, &win.active_path)
+            .map_or(false, pane_takes_wheel);
         let sgr_btn: u8 = if up { 64 } else { 65 };
         let wheel_delta: i16 = if up { 120 } else { -120 };
         let bs = ((wheel_delta as i32) << 16) as u32;
@@ -1816,6 +2090,36 @@ fn remote_scroll_wheel(app: &mut AppState, x: u16, y: u16, up: bool) {
 pub fn remote_scroll_up(app: &mut AppState, x: u16, y: u16) { remote_scroll_wheel(app, x, y, true); }
 pub fn remote_scroll_down(app: &mut AppState, x: u16, y: u16) { remote_scroll_wheel(app, x, y, false); }
 
+/// A pane mouse event for floating pane `pane_id` of the active window,
+/// content relative. A click makes it the active pane and brings it to the
+/// front (tmux MouseDown1Pane, `select-pane -t=`, and
+/// `window_redraw_active_switch`, window.c); the event goes to its program
+/// when that program asked for the mouse (`send-keys -M`), as for a tiled
+/// pane. Returns false when `pane_id` is not such a float.
+fn handle_floating_pane_mouse(app: &mut AppState, pane_id: usize, button: u8, col: i16, row: i16, press: bool) -> bool {
+    let win = &mut app.windows[app.active_idx];
+    let Some(mut fi) = win.floating.iter().position(|fp| fp.id == pane_id) else { return false };
+    // A press of the left, middle or right button.
+    if button <= 2 && press {
+        fi = crate::tree::raise_floating(win, fi);
+        win.floating_focus = Some(fi);
+    }
+    let win_name = win.name.clone();
+    let pane = &mut win.floating[fi].pane;
+    let wants = if button == 35 { pane_takes_bare_motion(pane) } else { pane_takes_click(pane) };
+    if wants {
+        let button_state = match (button, press) {
+            (0, true) => mouse_inject::FROM_LEFT_1ST_BUTTON_PRESSED,
+            (1, true) => mouse_inject::FROM_LEFT_2ND_BUTTON_PRESSED,
+            (2, true) => mouse_inject::RIGHTMOST_BUTTON_PRESSED,
+            _ => 0,
+        };
+        let event_flags = if button == 32 || button == 35 { mouse_inject::MOUSE_MOVED } else { 0 };
+        inject_mouse_combined(pane, col, row, button, press, button_state, event_flags, &win_name);
+    }
+    true
+}
+
 /// Handle a semantic mouse event from the client.
 /// The client has already determined the target pane and computed pane-relative
 /// coordinates, so no coordinate translation is needed.
@@ -1823,6 +2127,9 @@ pub fn handle_pane_mouse(app: &mut AppState, pane_id: usize, button: u8, col: i1
     // The line number gutter of each pane, for the pointer column to be
     // brought back through (see `CopyGutter`).
     let gutter = CopyGutter::snapshot(app);
+    if handle_floating_pane_mouse(app, pane_id, button, col, row, press) {
+        return;
+    }
     // Find the pane by ID and focus it
     let win = &mut app.windows[app.active_idx];
     let mut found_path: Option<Vec<usize>> = None;
@@ -1913,10 +2220,10 @@ pub fn handle_pane_mouse(app: &mut AppState, pane_id: usize, button: u8, col: i1
             // discard the selection.
             if row <= 0 {
                 app.copy_mouse_down_cell = None;
-                scroll_copy_up(app, 1 + ((-row) as usize / 2).min(4));
+                crate::copy_mode::scroll_copy_view(app, 1 + ((-row) as usize / 2).min(4), true);
             } else if row >= max_r {
                 app.copy_mouse_down_cell = None;
-                scroll_copy_down(app, 1 + ((row - max_r) as usize / 2).min(4));
+                crate::copy_mode::scroll_copy_view(app, 1 + ((row - max_r) as usize / 2).min(4), false);
             }
         } else if button == 0 && !press && app.click_finish_at.is_some() {
             // The release of a built-in double / triple click: the selection
@@ -2023,7 +2330,7 @@ pub fn handle_pane_mouse(app: &mut AppState, pane_id: usize, button: u8, col: i1
     let win = &mut app.windows[app.active_idx];
     let win_name = win.name.clone();
     if let Some(pane) = active_pane_mut(&mut win.root, &win.active_path) {
-        let wants = if button == 35 { pane_wants_bare_motion(pane) } else { pane_wants_click(pane) };
+        let wants = if button == 35 { pane_takes_bare_motion(pane) } else { pane_takes_click(pane) };
         if wants {
             let button_state = match (button, press) {
                 (0, true) => mouse_inject::FROM_LEFT_1ST_BUTTON_PRESSED,
@@ -2105,9 +2412,9 @@ pub fn copy_drag_begin(app: &mut AppState, pane_id: usize, anchor_col: i16, anch
     // immediately so the selection keeps growing (the bottom edge only
     // moves when the view was scrolled back; at offset 0 it is a no-op).
     if row <= 0 {
-        scroll_copy_up(app, 1 + ((-row) as usize / 2).min(4));
+        crate::copy_mode::scroll_copy_view(app, 1 + ((-row) as usize / 2).min(4), true);
     } else if row >= max_r {
-        scroll_copy_down(app, 1 + ((row - max_r) as usize / 2).min(4));
+        crate::copy_mode::scroll_copy_view(app, 1 + ((row - max_r) as usize / 2).min(4), false);
     }
 }
 
@@ -2175,8 +2482,13 @@ pub fn handle_pane_scroll(app: &mut AppState, pane_id: usize, up: bool, at: Opti
     // Gating on mouse_protocol_mode (what #360's check kept) routed the wheel
     // into pi's focused input box via PSReadLine's spurious mouse tracking;
     // see pane_in_alt_screen for the full rationale.
-    let alt = active_pane(&win.root, &win.active_path)
-        .map_or(false, |p| pane_wheel_forward(p));
+    //
+    // `more.com` is asked about before the record reader check, so that
+    // check never takes the wheel from it (see `foreground_is_legacy_pager`).
+    let alt = active_pane_mut(&mut win.root, &win.active_path)
+        .is_some_and(|p| {
+            pane_wheel_forward(p) || (legacy_record_reader(p) && !foreground_is_legacy_pager(p))
+        });
     {
         let p = active_pane(&win.root, &win.active_path);
         mouse_log(&format!(
@@ -2232,37 +2544,13 @@ pub fn handle_pane_scroll(app: &mut AppState, pane_id: usize, up: bool, at: Opti
     // (regression 3.3.4→3.3.5+).
     //
     // The one legacy pager that genuinely needs help stays as an exact
-    // allowlist. `more.com` is a DOS-heritage getch()-style reader that
-    // parses no ANSI escape sequences at all, so arrow keys are a silent
-    // no-op for it — proven by direct keystroke testing (Enter advances one
-    // line, Space one page, arrows do nothing). It's also forward-only by
-    // design (MS docs: no backward paging), so only wheel-down gets the
+    // allowlist (`foreground_is_legacy_pager`). `more.com` is forward-only
+    // by design (MS docs: no backward paging), so only wheel-down gets the
     // Enter-advance treatment; wheel-up falls through to copy-mode entry,
     // which already works because psmux's own scrollback buffer captured
     // everything `more` printed regardless of what `more` can rewind to.
-    //
-    // `non_shell_fg` is gated on a *confirmed* `Some(false)` from the
-    // process-identity check in platform::process_info::foreground_is_shell
-    // (the same tri-state helper Ctrl+C routing uses for issue #381/#285) —
-    // never on `None` (probe failure) or `Some(true)` (confirmed shell).
-    // This deliberately avoids content-based fullscreen heuristics, which
-    // misclassify a normal shell whose
-    // screen happens to be full (prompt at the bottom) as a TUI app, which
-    // is exactly the false positive #360 fixed for copy-mode entry. Process
-    // identity has no such ambiguity — a real shell binary is never
-    // misreported as "not a shell". The legacy-pager exe-name check is
-    // similarly precise (an exact allowlist, not a guess), so Enter is only
-    // ever forwarded to the one program confirmed to want it — never to an
-    // arbitrary non-shell foreground, where an unsolicited Enter could
-    // submit a REPL/confirmation prompt the user didn't intend to trigger.
-    let (non_shell_fg, fg_name) = active_pane_mut(&mut win.root, &win.active_path)
-        .map_or((false, None), scroll_foreground_classify);
-    // `get_foreground_process_name` returns the exe stem without extension
-    // (e.g. "more" for more.com/more.exe), matching how `is_shell_exe`'s own
-    // allowlist ("pwsh", "cmd", ...) is written — verified directly via
-    // PSMUX_MOUSE_DEBUG against a live `more.com` child (fg_name=Some("more")).
-    let is_legacy_pager = non_shell_fg && fg_name.as_deref()
-        .map_or(false, |n| n.eq_ignore_ascii_case("more"));
+    let is_legacy_pager = active_pane_mut(&mut win.root, &win.active_path)
+        .is_some_and(foreground_is_legacy_pager);
 
     if is_legacy_pager && !up {
         // `more.com`: Enter is its "advance one line" key.
@@ -2306,6 +2594,21 @@ pub fn handle_pane_scroll(app: &mut AppState, pane_id: usize, up: bool, at: Opti
 /// pane, both landing in `window_clock_key` (#1058). Returns whether a clock
 /// closed, so the caller fires pane-mode-changed.
 pub fn handle_pane_wheel(app: &mut AppState, pane_id: usize, up: bool, at: Option<(i16, i16)>, mods: u8) -> bool {
+    // A floating pane: its program gets the notch when it asked for the mouse
+    // (tmux WheelUpPane, `send -M` with #{mouse_any_flag}). psmux has no copy
+    // mode in a floating pane, so otherwise nothing happens, and the tiled
+    // pane under it never scrolls.
+    let win = &mut app.windows[app.active_idx];
+    if let Some(fp) = win.floating.iter_mut().find(|fp| fp.id == pane_id) {
+        if pane_takes_wheel(&mut fp.pane) {
+            let sgr_btn: u8 = (if up { 64 } else { 65 }) + crate::mouse_keys::sgr_mod_bits(crate::mouse_keys::mods_from_mask(mods));
+            let button_state = (((if up { 120i16 } else { -120 }) as i32) << 16) as u32;
+            let (col, row) = at.unwrap_or((0, 0));
+            let win_name = win.name.clone();
+            inject_mouse_combined(&mut fp.pane, col, row, sgr_btn, true, button_state, mouse_inject::MOUSE_WHEELED, &win_name);
+        }
+        return false;
+    }
     if !app.mouse_enabled || matches!(app.mode, Mode::PopupMode { .. }) {
         handle_pane_scroll(app, pane_id, up, at);
         return false;
@@ -2376,6 +2679,12 @@ pub fn handle_pane_hwheel(app: &mut AppState, pane_id: usize, right: bool, at: O
             // (window_clock_key, #1058).
             if crate::copy_mode::close_clock_of(app, pane_id) {
                 return true;
+            }
+            // A floating pane's program gets the notch when it asked for the
+            // mouse, as handle_pane_wheel does for the vertical wheel; the
+            // focus stays where it is (tmux `send -M` selects nothing).
+            if forward_wheel_button_to_float(app, pane_id, btn, at) {
+                return false;
             }
             focus_pane_by_id(app, pane_id);
             forward_wheel_button_to_active_pane(app, btn, at);
@@ -2540,7 +2849,7 @@ pub fn forward_mouse_to_pane(app: &mut AppState, pane_id: usize, btn: u8, press:
     }
     let win_name = app.windows.get(app.active_idx).map(|w| w.name.clone()).unwrap_or_default();
     let Some(pane) = crate::tree::find_pane_mut_by_id_global(app, pane_id) else { return };
-    let wants = if btn & 64 != 0 { pane_wheel_forward(pane) } else { pane_wants_click(pane) };
+    let wants = if btn & 64 != 0 { pane_takes_wheel(pane) } else { pane_takes_click(pane) };
     if !wants {
         return;
     }
@@ -2572,6 +2881,11 @@ pub fn handle_client_pane_mouse(app: &mut AppState, pane_id: usize, button: u8, 
     if matches!(button, 0 | 1 | 2) && press && !replay && crate::copy_mode::has_clock(app, pane_id) {
         focus_pane_id(app, pane_id, true);
         return crate::copy_mode::close_clock_of(app, pane_id);
+    }
+    // A floating pane takes the event and nothing else: the double and
+    // triple click selections are copy mode, which a float does not have.
+    if handle_floating_pane_mouse(app, pane_id, button, col, row, press) {
+        return false;
     }
     handle_pane_mouse(app, pane_id, button, col, row, press);
     if button == 0 && press && !replay {
@@ -2657,7 +2971,7 @@ fn multi_click(app: &mut AppState, double: bool, pane_id: usize, col: i16, row: 
                 if app.pwsh_mouse_selection {
                     return;
                 }
-                let wants = crate::tree::find_pane_mut_by_id_global(app, pane_id).map_or(false, |p| pane_wants_click(p));
+                let wants = crate::tree::find_pane_mut_by_id_global(app, pane_id).map_or(false, |p| pane_takes_click(p));
                 if wants {
                     return;
                 }
@@ -2709,7 +3023,7 @@ pub fn send_mouse_event(app: &mut AppState) {
     let win_name = win.name.clone();
     let Some(pane) = active_pane_mut(&mut win.root, &win.active_path) else { return };
     // tmux input_key_mouse: a report only for a program that asked for one.
-    let wants = if btn & 64 != 0 { pane_wheel_forward(pane) } else { pane_wants_click(pane) };
+    let wants = if btn & 64 != 0 { pane_takes_wheel(pane) } else { pane_takes_click(pane) };
     if !wants {
         return;
     }
@@ -2776,7 +3090,7 @@ fn forward_wheel_to_active_pane(app: &mut AppState, up: bool, at: Option<(i16, i
     let win = &mut app.windows[app.active_idx];
     let win_name = win.name.clone();
     let Some(pane) = active_pane_mut(&mut win.root, &win.active_path) else { return };
-    if !pane_wheel_forward(pane) {
+    if !pane_takes_wheel(pane) {
         mouse_log("  -> unbound wheel key, pane has no mouse reporting: nothing (tmux parity)");
         return;
     }
@@ -2788,6 +3102,23 @@ fn forward_wheel_to_active_pane(app: &mut AppState, up: bool, at: Option<(i16, i
         button_state, mouse_inject::MOUSE_WHEELED, &win_name);
 }
 
+/// `forward_wheel_button_to_active_pane` for floating pane `pane_id` of the
+/// active window: SGR 66/67 and a MOUSE_HWHEELED record to its program when
+/// it asked for the mouse. Returns false when `pane_id` is not such a float.
+fn forward_wheel_button_to_float(app: &mut AppState, pane_id: usize, btn: u8, at: Option<(i16, i16)>) -> bool {
+    let Some((button_state, flags)) = hwheel_record(btn) else { return false };
+    let win = &mut app.windows[app.active_idx];
+    let win_name = win.name.clone();
+    let Some(fp) = win.floating.iter_mut().find(|fp| fp.id == pane_id) else { return false };
+    if pane_takes_wheel(&mut fp.pane) {
+        let (col, row) = at.unwrap_or((0, 0));
+        inject_mouse_combined(&mut fp.pane, col, row, btn, true, button_state, flags, &win_name);
+    } else {
+        mouse_log("  -> horizontal wheel over a floating pane with no mouse reporting: nothing (tmux parity)");
+    }
+    true
+}
+
 /// The horizontal sibling of `forward_wheel_to_active_pane`: SGR 66/67 (with
 /// modifier bits) and a MOUSE_HWHEELED record, behind the same #598 gate.
 fn forward_wheel_button_to_active_pane(app: &mut AppState, btn: u8, at: Option<(i16, i16)>) {
@@ -2795,7 +3126,7 @@ fn forward_wheel_button_to_active_pane(app: &mut AppState, btn: u8, at: Option<(
     let win = &mut app.windows[app.active_idx];
     let win_name = win.name.clone();
     let Some(pane) = active_pane_mut(&mut win.root, &win.active_path) else { return };
-    if !pane_wheel_forward(pane) {
+    if !pane_takes_wheel(pane) {
         mouse_log("  -> unbound horizontal wheel, pane has no mouse reporting: nothing (tmux parity)");
         return;
     }
@@ -4536,13 +4867,6 @@ pub fn break_pane_to_window(app: &mut AppState) {
     let _ = break_pane(app, &BreakPaneRequest::default());
 }
 
-/// `clear-history`: drop the active pane's scrollback.
-///
-/// tmux (cmd-capture-pane.c:418) resets every mode on the pane first and then
-/// calls `grid_clear_history(wp->base.grid)`, i.e. the LIVE grid, with copy
-/// mode gone. That ordering is load bearing: while copy mode is up `pane.term`
-/// is the frozen snapshot, so clearing it would wipe the screen the user is
-/// reading and leave the live scrollback untouched.
 /// `send-keys -R` (tmux cmd-send-keys.c: colour_palette_clear and
 /// input_reset(wp->ictx, 1)): the pane's terminal state goes back to what a
 /// new program starts with, the screen is cleared and the program is sent
@@ -4564,6 +4888,10 @@ pub fn reset_active_pane_terminal(app: &mut AppState) {
 /// with `-H` forget its hyperlinks (`screen_reset_hyperlinks`).  The visible
 /// screen, the alternate screen, the cursor and the modes the program asked
 /// for all stay, so a full screen program keeps drawing where it was.
+///
+/// Copy mode goes first, as in tmux: while it is up `pane.term` is the frozen
+/// snapshot, so clearing it would wipe the screen the user is reading and
+/// leave the live history untouched.
 pub fn clear_active_pane_history(app: &mut AppState, reset_hyperlinks: bool) {
     if app.mode.in_copy() {
         exit_copy_mode(app);
@@ -4765,7 +5093,7 @@ pub fn respawn_active_pane(app: &mut AppState, pty_system_ref: Option<&dyn porta
     // respawning a pane with the teammate launch command). Without a command,
     // fall back to the configured default shell (original behavior).
     let mut shell_cmd = if command.is_some() {
-        crate::pane::build_command(command, app.env_shim, app.allow_predictions)
+        crate::pane::build_command_in(command, crate::pane::command_shell_for(&expanded_shell).as_deref(), app.env_shim, app.allow_predictions)
     } else if !expanded_shell.is_empty() {
         build_default_shell(&expanded_shell, app.env_shim, app.allow_predictions)
     } else {
@@ -5013,6 +5341,10 @@ mod test_issue604_wsl_nvim_mouse;
 mod test_issue597_legacy_mouse_bypass;
 
 #[cfg(test)]
+#[path = "../tests-rs/test_issue1089_record_reader_mouse.rs"]
+mod test_issue1089_record_reader_mouse;
+
+#[cfg(test)]
 #[path = "../tests-rs/test_issue613_wheel_gate_durability.rs"]
 mod test_issue613_wheel_gate_durability;
 
@@ -5035,6 +5367,10 @@ mod test_issue1036_hwheel_mouse_keys;
 #[cfg(test)]
 #[path = "../tests-rs/test_wheel_record_once.rs"]
 mod test_wheel_record_once;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue1092_openconsole_mouse_record.rs"]
+mod test_issue1092_openconsole_mouse_record;
 
 #[cfg(test)]
 #[path = "../tests-rs/test_respawn_pane_refusal_survives.rs"]
@@ -5067,3 +5403,7 @@ mod test_issue708_respawn_history_env;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue732_copy_mouse_gutter.rs"]
 mod test_issue732_copy_mouse_gutter;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_floating_pane_mouse.rs"]
+mod tests_floating_pane_mouse;

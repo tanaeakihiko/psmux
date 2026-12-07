@@ -210,6 +210,7 @@ reproduce, then clear it.
 | Variable | What it does |
 |---|---|
 | `PSMUX_CONPTY_DIR=<dir>` | Loads `<dir>\conpty.dll` and uses the `OpenConsole.exe` next to it as every pane's console host |
+| `set -s conpty-host auto` or `<dir>` | The same from the config, with a Microsoft signature check; see [Choosing the console host](#choosing-the-console-host-conpty-host) |
 | unset (the default) | The system ConPTY in `kernel32.dll`, driving the inbox `conhost.exe` |
 
 Every psmux pane is a pseudoconsole, and the process that owns that pseudoconsole is a console
@@ -219,7 +220,7 @@ component out of band, as a `conpty.dll` plus an `OpenConsole.exe`, so an applic
 newer console host than the one in the box. That is how Windows Terminal and WezTerm work.
 
 psmux does not ship either file and never loads one on its own. Nothing but `kernel32.dll` is
-touched unless you name a directory yourself, which is the point of this variable: it is an
+touched unless you name a directory yourself (here, or with the `conpty-host` option below), which is the point of this variable: it is an
 escape hatch for a host whose inbox `conhost.exe` has a defect you are stuck with, not a
 supported configuration. The DLL is loaded by absolute path with
 `LOAD_WITH_ALTERED_SEARCH_PATH`, so the `OpenConsole.exe` that gets spawned is the one beside the
@@ -274,6 +275,68 @@ DA1 / DA2 / DSR / DECRQM      answered by host   answered by psmux
 XTVERSION                     answered by psmux  answered by psmux
 ```
 
+#### Choosing the console host (`conpty-host`)
+
+The `conpty-host` server option does the same job as `PSMUX_CONPTY_DIR` from the config file, and
+can find the files for you. psmux still ships no console host; the option only uses one that is
+already on the machine.
+
+```tmux
+set -s conpty-host auto            # use an installed OpenConsole if a good one is there
+set -s conpty-host inbox           # the default: the conhost in Windows, exactly as before
+set -s conpty-host "C:/tools/oc"   # a folder you filled yourself
+```
+
+Why you might want it: the inbox `conhost.exe` holds every PowerShell keystroke for one 16 ms
+render frame (PSReadLine hides the cursor, the host paints that at once and then sleeps a frame
+before it paints the character). OpenConsole 1.22 and newer passes the writes through. Measured
+in a Windows 11 VM, pwsh in a psmux pane echoes a keystroke in about 17.7 ms on the inbox host and
+about 3.8 ms under `auto`; cmd.exe, which does not hide the cursor, is fast on both.
+
+What `auto` looks for: the `conpty.dll` and `OpenConsole.exe` that VS Code, VS Code Insiders and
+Cursor carry in `resources\app\node_modules\node-pty\build\Release\conpty`, per user under
+`%LOCALAPPDATA%\Programs` and per machine under `Program Files`, including the versioned
+`<app>\<commit>\resources\...` layout newer VS Code builds use. When several pass, the newest
+wins. Windows Terminal is not a source: its package has an `OpenConsole.exe` but builds the
+ConPTY client into its own binaries, so there is no `conpty.dll` to load. WezTerm's bundled
+conpty is older than 1.22 and pays the same 16 ms frame.
+
+What a pair must pass, for `auto` and for a folder alike, before anything is loaded:
+
+* both files are there, in one folder, and the folder is an absolute path;
+* both carry a file version of 1.22 or newer;
+* both have a valid Authenticode signature whose signer is Microsoft Corporation and whose chain
+  ends in a Microsoft root (`WinVerifyTrust` plus the Microsoft root chain policy, checked
+  offline, no network);
+* the files are opened first and kept open with sharing for read only, the signature is checked
+  on that open handle, and `conpty.dll` is loaded from the handle's own final path. While psmux
+  holds them, nobody can change, delete or rename the two files or any folder above them, so the
+  file checked is the file loaded, and the `OpenConsole.exe` started for every new pane is the
+  one that was checked. One side effect: an updater cannot remove that folder while a psmux
+  server that uses it is running, which is already true of any program that has a DLL loaded;
+* `conpty.dll` is loaded with `LOAD_LIBRARY_SEARCH_SYSTEM32`, so anything it imports comes from
+  System32, never from its own folder, the working directory or `PATH`.
+
+Anything that fails falls back to the inbox host and the server keeps working. Ask it what it
+chose:
+
+```powershell
+psmux display -p '#{conpty_host} #{conpty_host_version} #{conpty_host_path}'
+psmux display -p '#{conpty_host_reason}'
+```
+
+`#{conpty_host}` is `inbox` or `openconsole`. `#{conpty_host_reason}` names the rule a refused
+pair broke, for example `auto refused ...\conpty (conpty.dll signature: hash mismatch (file was
+modified)); using inbox`.
+
+When it takes effect: the server reads the option once its config has run, before the first
+pane you see is kept, and a warm standby reads it again when a new session claims it, so a
+config edit reaches the next `new-session`. A `set -s conpty-host ...` typed into a running
+server is stored and shown by `show -s`, and applies to the next server; the panes already
+running keep their host. `PSMUX_CONPTY_DIR`, when set, wins over the option. With the option
+unset or `inbox`, nothing is probed or loaded and every pane starts exactly as it did before the
+option existed.
+
 #### Who answers the terminal's round trip questions
 
 A program in a pane can ask the terminal what it is and what modes it has on. psmux answers
@@ -291,13 +354,42 @@ three seconds**, because OpenConsole opens a pane by writing `ESC[1t ESC[c` towa
 parks the child inside its console connect until the DA1 reply arrives. psmux answering the
 queries removes both: prompt at 616 / 617 / 615 ms where it used to be 3777 / 3747 / 3799 ms.
 
-One deliberate difference from tmux: DECRQM for mode **2026** (synchronized output) reports `0`,
-not recognised, rather than tmux's `2`. psmux has no synchronized output to offer, and `0` is
-byte for byte what the inbox host already answers on this build, so a pane sees the same reply
-whichever console host is under it.
+One deliberate difference from tmux: DECRQM for mode **2031** (theme update notifications)
+reports `0`, not recognised, rather than tmux's `1` or `2`, because psmux sends no theme change
+notification. Every mode psmux answers is answered as it stood at the query; the modes are
+listed in [compatibility.md](compatibility.md#mode-query-decrqm).
 
 The keystroke win is real and large. Set this when you want it, knowing you are also taking on a
 console host that Windows Update does not patch for you.
+
+#### Colours and attributes on Windows 10
+
+The inbox `conhost.exe` of Windows 10 19045 keeps what a program writes in its own buffer and
+sends psmux a repaint of it in its own spelling, so some colours and attributes change or are gone
+before psmux reads the pane. psmux shows what reaches it. Measured on 19045.6466 (inbox conhost
+10.0.19041.320), a program writing each SGR and then text:
+
+```
+the program writes                     psmux reads
+37, 38;5;7, 40                         nothing (the host's default colours)
+1, 1;37, 1;31                          bold and the bright colour: 1;97, 1;97, 1;91
+38;5;0 to 15, 48;5;4                   the 16 colour codes: 38;5;9 as 91, 48;5;4 as 44
+38;5;16 to 255, 48;5;16 to 255         the RGB of the index: 38;5;240 as 38;2;88;88;88
+7 (reverse)                            the two colours swapped: 30;47 for the defaults
+4:0                                    24
+2, 4:1 to 4:5, 21, 53, 58, 38:2::r:g:b nothing
+3, 4, 5, 8, 9, 38;2, 48;2              unchanged
+```
+
+So a pane there has no faint text, no underline styles or underline colour and no overline, and
+a 256 colour index is drawn as its RGB. The same host also writes blank cells at the end of a line
+as `ESC[K` in the default colours when it repaints, which it does when the pane is resized, so a
+background colour on trailing blanks is lost then. The OpenConsole named by `PSMUX_CONPTY_DIR`
+(1.25.2609.30003) passes every one of these unchanged, as the inbox host of Windows 11 does.
+
+A psmux client attached in a console window on that build draws through the same host. Some
+updates of 19045 keep no overline in a console window either (19045.6466 drops it, 19045.7807
+keeps it), and there the status line shows none.
 
 #### Sixel images need this host
 

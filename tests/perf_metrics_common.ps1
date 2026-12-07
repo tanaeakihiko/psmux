@@ -60,7 +60,12 @@
 # 3 added the `load` block to the envelope. Everything schema 2 carried is still
 # carried under the same names, so a schema 2 file and a schema 3 file line up
 # field for field and perf_summary.ps1 reads both.
-$script:PerfSchema = 3
+#
+# 4 added, all additive: peak_ws_mb, user_cpu_ms and kernel_cpu_ms on every
+# process sample, psmux_total_peak_ws_mb on every memory summary, and
+# suite_elapsed_s in the envelope (how long the suite process had been running
+# when it wrote the file, so the cost of a perf run is itself on record).
+$script:PerfSchema = 4
 
 # ── percentiles ───────────────────────────────────────────────────────────
 # Nearest rank on the sorted sample, which is the rule the keystroke gate
@@ -269,6 +274,8 @@ function Get-PerfEnvelope {
     # here, so no perf JSON can be written without saying what the machine was
     # doing. It costs one second, once, at the end of a run.
     if ($script:PerfLoadSamples.Count -eq 0) { Add-PerfLoadSample "at_write" | Out-Null }
+    $elapsed = $null
+    try { $elapsed = [math]::Round(((Get-Date) - (Get-Process -Id $PID).StartTime).TotalSeconds, 1) } catch { }
     return [ordered]@{
         schema    = $script:PerfSchema
         suite     = $Suite
@@ -282,6 +289,81 @@ function Get-PerfEnvelope {
         cpu_count = [Environment]::ProcessorCount
         ram_gb    = $ram
         load      = (Get-PerfLoadSummary)
+        suite_elapsed_s = $elapsed
+    }
+}
+
+# ── every psmux process a run started: CPU seconds and peak working set ──
+#
+# The resource blocks above sample one session's server and client at chosen
+# moments. The owner also wants every perf JSON to say what the WHOLE run cost
+# in psmux processes: servers (warm standbys included), attached clients and
+# the one shot CLI processes that live long enough to be seen. A suite calls
+# Add-PerfPsmuxUsage at the points where its processes are still alive (before
+# every kill-server, after every cell); each call reads every process running
+# this exact binary whose command line names one of the suite's namespaces,
+# and remembers per process (pid plus start time, so a recycled pid is a new
+# entry) the highest CPU time and the peak working set it has seen. CPU time
+# only grows and PeakWorkingSet64 is the process's own high water mark, so a
+# sample taken just before teardown carries the whole life of the process.
+#
+# Write-PerfMetrics adds the summary as `psmux_usage` to every JSON written
+# after at least one call. Nothing here kills anything.
+$script:PerfPsmuxUsage = @{}
+$script:PerfPsmuxUsageCalls = 0
+
+function Add-PerfPsmuxUsage {
+    param([string]$Binary, [string]$NsPattern = "", [string]$Label = "")
+    if (-not $Binary) { return }
+    $script:PerfPsmuxUsageCalls++
+    $want = $Binary
+    try { $want = [IO.Path]::GetFullPath($Binary) } catch { }
+    $name = [IO.Path]::GetFileNameWithoutExtension($Binary)
+    $procs = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
+    foreach ($p in $procs) {
+        $path = $null
+        try { $path = $p.Path } catch { }
+        if (-not $path -or $path -ine $want) { continue }
+        $start = 0
+        try { $start = $p.StartTime.Ticks } catch { }
+        $key = "$($p.Id):$start"
+        $e = $script:PerfPsmuxUsage[$key]
+        if ($null -eq $e) {
+            $cl = ""
+            try { $cl = [string](Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)" -ErrorAction Stop).CommandLine } catch { }
+            # Not ours: remembered as skipped so its command line is read once.
+            if ($NsPattern -and $cl -notmatch ("(?i)-L\s+(" + $NsPattern + ")(\s|$)")) { $script:PerfPsmuxUsage[$key] = $false; continue }
+            $role = if ($cl -match '(?i)(^|\s)server(\s|$)') { if ($cl -match '__warm__') { "standby" } else { "server" } } else { "client" }
+            $e = @{ pid = $p.Id; role = $role; cpu_ms = 0.0; peak_ws_mb = 0.0; first_label = $Label }
+            $script:PerfPsmuxUsage[$key] = $e
+        }
+        if ($e -eq $false) { continue }
+        try { $c = $p.TotalProcessorTime.TotalMilliseconds; if ($c -gt $e.cpu_ms) { $e.cpu_ms = $c } } catch { }
+        try { $w = $p.PeakWorkingSet64 / 1MB; if ($w -gt $e.peak_ws_mb) { $e.peak_ws_mb = $w } } catch { }
+    }
+}
+
+function Get-PerfPsmuxUsageSummary {
+    $rows = @($script:PerfPsmuxUsage.Values | Where-Object { $_ -is [hashtable] })
+    $byRole = [ordered]@{}
+    foreach ($r in @("server", "standby", "client")) {
+        $x = @($rows | Where-Object { $_.role -eq $r })
+        $byRole[$r] = [ordered]@{
+            processes      = $x.Count
+            cpu_s          = [math]::Round((($x | Measure-Object -Property cpu_ms -Sum).Sum) / 1000.0, 3)
+            peak_ws_mb_max = [math]::Round([double](($x | Measure-Object -Property peak_ws_mb -Maximum).Maximum), 2)
+        }
+    }
+    return [ordered]@{
+        samples        = $script:PerfPsmuxUsageCalls
+        processes      = $rows.Count
+        # Total CPU time of every psmux process seen, user plus kernel, seconds.
+        cpu_s          = [math]::Round((($rows | Measure-Object -Property cpu_ms -Sum).Sum) / 1000.0, 3)
+        # The largest working set any one psmux process reached.
+        peak_ws_mb_max = [math]::Round([double](($rows | Measure-Object -Property peak_ws_mb -Maximum).Maximum), 2)
+        # Sum of every process's own peak: an upper bound on psmux memory at once.
+        peak_ws_mb_sum = [math]::Round([double](($rows | Measure-Object -Property peak_ws_mb -Sum).Sum), 2)
+        by_role        = $byRole
     }
 }
 
@@ -315,6 +397,9 @@ function Write-PerfMetrics {
         # get_Keys(), not .Keys: on a dictionary that HAS a "keys" entry,
         # .Keys returns that entry and the copy loop walks the wrong thing.
         foreach ($k in @($Data.get_Keys())) { $payload[$k] = $Data[$k] }
+        if ($script:PerfPsmuxUsageCalls -gt 0 -and -not $payload.Contains("psmux_usage")) {
+            $payload["psmux_usage"] = Get-PerfPsmuxUsageSummary
+        }
         $path = Join-Path $dir "$FileStem-$Stamp.json"
         ($payload | ConvertTo-Json -Depth $Depth) | Set-Content -LiteralPath $path -Encoding UTF8
         return $path
@@ -322,6 +407,69 @@ function Write-PerfMetrics {
         Write-Host "[WARN] could not write the metrics JSON: $_" -ForegroundColor Yellow
         return $null
     }
+}
+
+# ── may this run open Windows Terminal windows and tabs? ────────────────
+# On 2026-12-02 at 03:54 the owner's Windows Terminal died with an access
+# violation in TerminalApp.dll while test_perf_vs_terminals.ps1 was opening
+# and closing tabs and splits (wt -w <name> nt / sp) in a named window of it.
+# One WindowsTerminal.exe hosts every WT window on the desktop, so the crash
+# took down every shell on the machine, the one running the tests included.
+# The WT legs therefore run only where a crash costs nothing: a disposable
+# machine (PSMUX_TEST_SANDBOX=1, which the farm VMs and the Docker image set),
+# or when the person running the suite opts in with PSMUX_PERF_ALLOW_HOST_WT=1.
+# Returns "" when allowed, otherwise the reason to print on the SKIP line.
+function Get-PerfWtSkipReason {
+    if ($env:PSMUX_TEST_SANDBOX -eq "1" -or $env:PSMUX_PERF_ALLOW_HOST_WT -eq "1") { return "" }
+    return "Windows Terminal legs skipped: they open and close WT tabs and splits, and a WT crash takes down every WT window on this machine, including the one running the tests. Set PSMUX_TEST_SANDBOX=1 (disposable VM or container) or PSMUX_PERF_ALLOW_HOST_WT=1 to run them."
+}
+
+# ── a console client in a console window of its own ──────────────────────
+# With Windows 11's default terminal set to "let Windows decide" or to Windows
+# Terminal, Start-Process of a console program does not get a conhost window:
+# the console is handed to Windows Terminal and opens as a TAB in whichever WT
+# window is running, on the owner's machine the one hosting the agent that runs
+# the suite. The measurement then depends on that setting (a WT pseudoconsole
+# in one place, a classic conhost window in another) and every launch churns
+# tabs in a WT the run does not own.
+#
+# conhost.exe started explicitly with a command line is never handed off. So a
+# visible client goes through it, and the returned object is the CLIENT's
+# process (what keylat attaches to and what the suite closes), with the console
+# host's pid added as ConsoleHostId. Closing the client closes its window: an
+# explicitly started conhost exits with the program it was started for.
+#
+# PSMUX_PERF_CONSOLE=default turns this off and launches the old way, for a run
+# that wants to measure whatever the machine's default terminal is.
+function Start-PerfConsoleProcess {
+    param([string]$FilePath, [string[]]$ArgumentList = @(), [int]$TimeoutMs = 10000)
+    $exe = $FilePath
+    try { $c = Get-Command $FilePath -CommandType Application -ErrorAction Stop | Select-Object -First 1; $exe = $c.Source } catch { }
+    $conhost = Join-Path $env:SystemRoot "System32\conhost.exe"
+    if ($env:PSMUX_PERF_CONSOLE -eq "default" -or -not (Test-Path $conhost)) {
+        if ($ArgumentList.Count -gt 0) { return (Start-Process -FilePath $exe -ArgumentList $ArgumentList -PassThru) }
+        return (Start-Process -FilePath $exe -PassThru)
+    }
+    $quote = { param($a) if ($a -eq "" -or $a -match '[\s"]') { '"' + ($a -replace '"', '\"') + '"' } else { $a } }
+    $line = (@($exe) + $ArgumentList | ForEach-Object { & $quote ([string]$_) }) -join " "
+    $h = Start-Process -FilePath $conhost -ArgumentList $line -PassThru
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+        $kid = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($h.Id)" -ErrorAction SilentlyContinue |
+            Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -ieq $exe) } | Select-Object -First 1
+        if ($kid) {
+            $p = Get-Process -Id ([int]$kid.ProcessId) -ErrorAction SilentlyContinue
+            if ($p) {
+                $p | Add-Member -NotePropertyName ConsoleHostId -NotePropertyValue $h.Id -Force
+                return $p
+            }
+        }
+        if ($h.HasExited) { break }
+        Start-Sleep -Milliseconds 5
+    }
+    # The client never appeared under the console host; do not leave the window.
+    if (-not $h.HasExited) { try { Stop-Process -Id $h.Id -Force -ErrorAction SilentlyContinue } catch { } }
+    throw "conhost.exe did not start $exe within $TimeoutMs ms"
 }
 
 # ── finding the processes of one session ──────────────────────────────────
@@ -380,15 +528,28 @@ function Get-PerfProcSample {
     if ($ProcId -le 0) { return $null }
     $p = Get-Process -Id $ProcId -ErrorAction SilentlyContinue
     if (-not $p) { return $null }
-    $cpu = 0.0
+    $cpu = 0.0; $usr = $null; $krn = $null
     try { $cpu = $p.TotalProcessorTime.TotalMilliseconds } catch { }
+    try { $usr = [math]::Round($p.UserProcessorTime.TotalMilliseconds, 1) } catch { }
+    try { $krn = [math]::Round($p.PrivilegedProcessorTime.TotalMilliseconds, 1) } catch { }
+    $peak = $null
+    try { $peak = [math]::Round($p.PeakWorkingSet64 / 1MB, 2) } catch { }
     return [pscustomobject]@{
         role       = $Role
         pid        = $ProcId
         name       = $p.ProcessName
         ws_mb      = [math]::Round($p.WorkingSet64 / 1MB, 2)
+        # The most this process has ever held resident since it started. A
+        # spike while a pane floods output, or while the pool fills, is gone
+        # from ws_mb by the time the sample is taken and stays here.
+        peak_ws_mb = $peak
         private_mb = [math]::Round($p.PrivateMemorySize64 / 1MB, 2)
         cpu_ms     = [math]::Round($cpu, 1)
+        # cpu_ms split into user and kernel time. Kernel time is pipe, socket
+        # and console I/O; a jump there with flat user time points at the I/O
+        # path rather than at parsing or rendering.
+        user_cpu_ms   = $usr
+        kernel_cpu_ms = $krn
         threads    = $p.Threads.Count
         # Kernel handles held. A leak of pipes, events or process handles per
         # pane shows here long before it shows in memory.
@@ -544,24 +705,29 @@ function Get-PerfTreeMemory {
 function Get-PerfMemorySummary {
     param($Snapshot)
     $o = [ordered]@{}
-    $wsTotal = 0.0; $privTotal = 0.0; $cpuTotal = 0.0; $hTotal = 0
+    $wsTotal = 0.0; $peakTotal = 0.0; $privTotal = 0.0; $cpuTotal = 0.0; $hTotal = 0
     foreach ($r in @($Snapshot.Keys)) {
         $o[$r] = [ordered]@{
-            pid        = $Snapshot[$r].pid
-            ws_mb      = $Snapshot[$r].ws_mb
-            private_mb = $Snapshot[$r].private_mb
-            cpu_ms     = $Snapshot[$r].cpu_ms
-            threads    = $Snapshot[$r].threads
-            handles    = $Snapshot[$r].handles
+            pid           = $Snapshot[$r].pid
+            ws_mb         = $Snapshot[$r].ws_mb
+            peak_ws_mb    = $Snapshot[$r].peak_ws_mb
+            private_mb    = $Snapshot[$r].private_mb
+            cpu_ms        = $Snapshot[$r].cpu_ms
+            user_cpu_ms   = $Snapshot[$r].user_cpu_ms
+            kernel_cpu_ms = $Snapshot[$r].kernel_cpu_ms
+            threads       = $Snapshot[$r].threads
+            handles       = $Snapshot[$r].handles
         }
         if ($r -in @("server", "client")) {
             $wsTotal += [double]$Snapshot[$r].ws_mb
+            if ($null -ne $Snapshot[$r].peak_ws_mb) { $peakTotal += [double]$Snapshot[$r].peak_ws_mb }
             $privTotal += [double]$Snapshot[$r].private_mb
             $cpuTotal += [double]$Snapshot[$r].cpu_ms
             if ($null -ne $Snapshot[$r].handles) { $hTotal += [int]$Snapshot[$r].handles }
         }
     }
     $o["psmux_total_ws_mb"] = [math]::Round($wsTotal, 2)
+    $o["psmux_total_peak_ws_mb"] = [math]::Round($peakTotal, 2)
     $o["psmux_total_private_mb"] = [math]::Round($privTotal, 2)
     $o["psmux_total_cpu_ms"] = [math]::Round($cpuTotal, 1)
     $o["psmux_total_handles"] = $hTotal
@@ -628,23 +794,31 @@ function Get-PerfShellSplit {
     }
     if ($null -eq $base -or $trials.Count -eq 0) { return $null }
 
-    # The server is the one process that writes keys into a pane; the client's
-    # file and any warm standby's carry no `w`.
+    # The server is the one process that writes the typed keys into a pane.
+    # The client's file carries no `w`, but a warm standby's can: on
+    # OpenConsole (conpty-host / PSMUX_CONPTY_DIR) the host asks DA1 at pane
+    # start and psmux writes the reply (`<E>[?1;2;4c`) into the pane, so "the
+    # first file with a `w`" was the standby's in some runs and the split
+    # matched 0 keys ("not verified"). Take the file whose writes carry the
+    # most of the typed characters.
     $dir = Split-Path -Parent $TraceBase
     $leaf = Split-Path -Leaf $TraceBase
+    $typed = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($tr in $trials) { [void]$typed.Add($tr.ch) }
     $events = $null
+    $bestKeys = 0
     foreach ($f in @(Get-ChildItem -Path $dir -Filter "$leaf.*" -ErrorAction SilentlyContinue)) {
         $ev = New-Object System.Collections.Generic.List[object]
-        $hasW = $false
+        $keys = 0
         foreach ($l in (Get-Content $f.FullName)) {
             $p = $l.Split(' ', 5)
             if ($p.Count -lt 5) { continue }
             $st = $p[1]
             if ($st -cne 'w' -and $st -cne 'r') { continue }
-            if ($st -ceq 'w') { $hasW = $true }
+            if ($st -ceq 'w' -and $typed.Contains($p[4])) { $keys++ }
             $ev.Add([pscustomobject]@{ t = [int64]$p[0]; s = $st; x = $p[4] })
         }
-        if ($hasW) { $events = $ev; break }
+        if ($keys -gt $bestKeys) { $events = $ev; $bestKeys = $keys }
     }
     if ($null -eq $events) { return $null }
 

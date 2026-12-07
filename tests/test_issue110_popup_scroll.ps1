@@ -79,7 +79,7 @@ try {
     Start-Sleep -Seconds 2
     $cap = & $PSMUX capture-pane -t $SESSION -p 2>&1 | Out-String
 
-    if ($cap -match "AFTER_POPUP_OK") {
+    if ($cap -match "(?m)^AFTER_POPUP_OK") {
         Write-Pass "1: Session functional after popup"
     } else {
         Write-Fail "1: Session not functional after popup. Got:`n$cap"
@@ -167,7 +167,7 @@ try {
     Start-Sleep -Seconds 2
     $cap = & $PSMUX capture-pane -t $SESSION -p 2>&1 | Out-String
 
-    if ($cap -match "MULTI_POPUP_OK") {
+    if ($cap -match "(?m)^MULTI_POPUP_OK") {
         Write-Pass "4: Session works after 3 sequential popups"
     } else {
         Write-Fail "4: Session broken after multiple popups. Got:`n$cap"
@@ -212,7 +212,9 @@ if ($tuiOk) {
 
     # TUI Test 3: Long-running popup dismissed via CLI
     Write-Test "TUI: Long popup dismissed via send-keys Escape"
-    & $script:TUI_PSMUX display-popup -t $TUI_SESSION_P110 -E "pwsh -NoProfile -NoLogo -Command Start-Sleep 30" 2>&1 | Out-Null
+    # display-popup waits for the popup to close while a client is attached
+    # (tmux parity), so it runs in a job while the test works on the popup.
+    Start-Job -ScriptBlock { param($p,$s) & $p display-popup -t $s -E "pwsh -NoProfile -NoLogo -Command Start-Sleep 30" 2>&1 } -ArgumentList $script:TUI_PSMUX,$TUI_SESSION_P110 | Out-Null
     Start-Sleep -Seconds 1
 
     $popActive = Safe-TuiQuery "#{popup_active}" -Session $TUI_SESSION_P110

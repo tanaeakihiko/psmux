@@ -37,6 +37,14 @@
 #
 # Layers: E2E over real consoles, native INPUT_RECORD injection, VT input path
 #         over a real ConPTY, key bindings, paste regression guard.
+#
+# Windows 10 (a build before 22000): in Part D the outer pane's inbox conhost
+# 19045 hands the client inside no CSI 13;2u at all (the inner pane's child
+# got nothing in 3 of 3 runs, while the control's plain bytes arrive), as it
+# passes a VT reader no key sequence it does not know. So there Part D expects
+# nothing to arrive. With PSMUX_CONPTY_DIR the panes run on OpenConsole, which
+# hands it on as Windows 11 does (3 of 3 runs on 19045), so Part D expects it
+# there, as test_altgr_letter_paste.ps1 does.
 
 $ErrorActionPreference = "Continue"
 $PSMUX = if ($env:PSMUX_EXE) { $env:PSMUX_EXE }
@@ -72,9 +80,30 @@ if (-not $bash) {
     $bcmd = Get-Command bash -EA SilentlyContinue
     if ($bcmd) { $bash = $bcmd.Source }
 }
+# The logger prints LOGGER_READY once stty has put the console in raw mode,
+# and the harness sends nothing before that word is on the pane.  Git Bash can
+# take far longer to start than any fixed pause: on a busy host bash -c alone
+# took 5 to 12 s, and bash -c "stty ...; cat -v" under a nested psmux 20 to
+# 55 s before cat.exe existed, so a key sent after the old 2 s pause reached a
+# console nobody was reading in raw mode yet, and the run read as "nothing
+# arrived" even for the plain byte control of Part D.
 $logger = Join-Path $tmp "bytelog654.cmd"
 if ($bash) {
-    "@echo off`r`n`"$bash`" -c `"stty raw -echo; cat -v`"`r`n" | Set-Content $logger -Encoding ASCII
+    "@echo off`r`n`"$bash`" -c `"stty raw -echo; printf LOGGER_READY; cat -v`"`r`n" | Set-Content $logger -Encoding ASCII
+}
+$LoggerReadySec = 120
+
+# Wait until the logger in $sess has printed LOGGER_READY.
+function Wait-Logger($ns, $sess) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt $LoggerReadySec) {
+        $cap = (& $PSMUX -L $ns capture-pane -t $sess -p 2>&1 | Out-String)
+        if ($cap -match "LOGGER_READY") { return $true }
+        if ($cap -match "no server running|no such session|can't find") { return $false }
+        Start-Sleep -Milliseconds 250
+    }
+    Write-Info "the byte logger in $sess did not start within $LoggerReadySec s"
+    return $false
 }
 
 # ── The record injector ─────────────────────────────────────────────────────
@@ -119,10 +148,8 @@ function Start-Console($ns, $sess, $conf) {
             & $PSMUX -L $ns has-session -t $sess 2>$null
             if ($LASTEXITCODE -eq 0) { $ok = $true; break }
         }
-        if ($ok) {
-            Start-Sleep -Seconds 2   # let the pane's child finish coming up
-            return $proc
-        }
+        # The pane's child must be reading in raw mode before a record goes in.
+        if ($ok -and (Wait-Logger $ns $sess)) { return $proc }
         try { if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -EA SilentlyContinue } } catch {}
         $script:OpenedPids = $script:OpenedPids | Where-Object { $_ -ne $proc.Id }
         & $PSMUX -L $ns kill-server 2>&1 | Out-Null
@@ -171,7 +198,7 @@ if ($ready) {
     for ($i = 1; $i -le $runs; $i++) {
         $ns = "i654a$i"; $s = "a654r$i"
         $proc = Start-Console $ns $s $null
-        if (-not $proc) { Write-Info "run ${i}: the client did not come up"; continue }
+        if (-not $proc) { Write-Skip "run ${i}: not scored, the client or its byte logger did not come up"; continue }
         # The seven records conhost delivers for one press of Shift+Enter, in
         # ONE WriteConsoleInput call: ESC [ 1 3 ; 2 u, vk 0, scan 0, key down.
         & $injExe $proc.Id "hexseq:1b,5b,31,33,3b,32,75" 2>&1 | Out-Null
@@ -186,7 +213,7 @@ if ($ready) {
         Stop-Console $ns $s $proc
     }
     if ($done -eq 0) {
-        Write-Skip "no attached client came up, so the console path went untested"
+        Write-Fail "no attached client came up, so the console path went untested"
     } elseif ($hit -eq $done) {
         Write-Pass "$hit/$done runs: the pane's child received ESC CR, psmux's Shift+Enter encoding"
     } else {
@@ -216,7 +243,7 @@ if ($ready) {
         $s  = "b654" + $case.name.Replace("-", "")
         $conf = Write-Conf ("bind" + $case.name.Replace("-", "")) $case.conf
         $proc = Start-Console $ns $s $conf
-        if (-not $proc) { Write-Fail "$($case.name): the client did not come up"; continue }
+        if (-not $proc) { Write-Fail "$($case.name): the client or its byte logger did not come up"; continue }
         $before = PaneCount $ns $s
         & $injExe $proc.Id $case.spec 2>&1 | Out-Null
         Start-Sleep -Milliseconds 1800
@@ -248,7 +275,7 @@ if ($ready) {
     for ($i = 1; $i -le $runs; $i++) {
         $ns = "i654c$i"; $s = "c654r$i"
         $proc = Start-Console $ns $s $null
-        if (-not $proc) { Write-Info "run ${i}: the client did not come up"; continue }
+        if (-not $proc) { Write-Skip "run ${i}: not scored, the client or its byte logger did not come up"; continue }
         & $injExe $proc.Id "burst:PA[13;2uXY" 2>&1 | Out-Null
         Start-Sleep -Milliseconds 1800
         $cap = Capture $ns $s
@@ -260,7 +287,7 @@ if ($ready) {
         Stop-Console $ns $s $proc
     }
     if ($done -eq 0) {
-        Write-Skip "no attached client came up, so the paste guard went untested"
+        Write-Fail "no attached client came up, so the paste guard went untested"
     } elseif ($verbatim -eq $done) {
         Write-Pass "$verbatim/$done runs: a paste carrying [13;2u reached the child verbatim"
     } else {
@@ -271,7 +298,7 @@ if ($ready) {
     $ns = "i654ct"; $s = "c654typed"
     $proc = Start-Console $ns $s $null
     if (-not $proc) {
-        Write-Fail "typed bracket: the client did not come up"
+        Write-Fail "typed bracket: the client or its byte logger did not come up"
     } else {
         & $injExe $proc.Id "type:[ab:60" 2>&1 | Out-Null
         Start-Sleep -Milliseconds 1500
@@ -318,7 +345,7 @@ function Start-Link($idx, $sessOut, $sessIn) {
     foreach ($tick in 1..20) {
         Start-Sleep -Seconds 1
         & $PSMUX -L $NS_IN has-session -t $sessIn 2>$null
-        if ($LASTEXITCODE -eq 0) { Start-Sleep -Seconds 2; return $true }
+        if ($LASTEXITCODE -eq 0) { return (Wait-Logger $NS_IN $sessIn) }
     }
     return $false
 }
@@ -349,7 +376,7 @@ if (-not $bash) {
             $up = Start-Link $i $so $si
         }
         if (-not $up) {
-            Write-Info "run ${i}: the ConPTY link did not come up"
+            Write-Skip "run ${i}: not scored, the ConPTY link or its byte logger did not come up"
             Stop-Link $so $si
             continue
         }
@@ -363,7 +390,10 @@ if (-not $bash) {
         Stop-Link $so $si
     }
     if ($done -eq 0) {
-        Write-Skip "no ConPTY link came up, so the VT path went untested"
+        Write-Fail "no ConPTY link came up, so the VT path went untested"
+    } elseif ([Environment]::OSVersion.Version.Build -lt 22000 -and -not $env:PSMUX_CONPTY_DIR) {
+        if ($hit -eq 0) { Write-Pass "0/$done runs: the outer pane's inbox conhost hands the client inside no CSI 13;2u on this host" }
+        else { Write-Fail "$hit/$done runs got CSI 13;2u through the inbox conhost of Windows 10, which passed none when measured" }
     } elseif ($hit -eq $done) {
         Write-Pass "$hit/$done runs: the VT path decoded CSI 13;2u  <-- the #654 silent half"
     } else {
@@ -379,7 +409,7 @@ if (-not $bash) {
         $up = Start-Link 0 $so $si
     }
     if (-not $up) {
-        Write-Skip "control: the ConPTY link did not come up"
+        Write-Fail "control: the ConPTY link or its byte logger did not come up, so the harness is unproven"
     } else {
         & $PSMUX -L $NS_OUT send-keys -t $so -H 41 0d 42 2>&1 | Out-Null
         Start-Sleep -Milliseconds 1500

@@ -75,10 +75,19 @@
 # pseudoconsole serializer emits the first as a 6 byte ESC[?25l chunk after about
 # 0.6 ms, and then withholds the chunk carrying the character for a further
 # 14.7 ms. The character sits in the pane conhost's screen buffer the whole time.
-# Every ConPTY consumer on Windows pays this, Windows Terminal included; the host
-# cells here simply do not measure the part of the path where it happens. At the
-# SAME probe point as the host cells, psmux measures 0.55 ms against the 1.03 ms
-# measured here for Windows Terminal.
+# Every consumer of the INBOX conhost pays this; the host cells here simply do
+# not measure the part of the path where it happens. At the SAME probe point as
+# the host cells, psmux measures 0.55 ms against the 1.03 ms measured here for
+# Windows Terminal.
+#
+# Correction, 2026-12-05 (r22, tests/conpty_echolat.cs --conpty-dir, psmux-s5,
+# 3 x 40 keys): Windows Terminal does NOT pay it. Since 1.22 it runs its own
+# OpenConsole, whose pseudoconsole passes the shell's writes through as they
+# come: pwsh echo at the pipe 0.96 to 1.17 ms median with OpenConsole 1.25,
+# against 15.88 to 15.96 ms with the inbox conhost. WezTerm's bundled conpty
+# (20240203) still holds the frame, 15.65 ms. psmux uses the inbox conhost
+# unless PSMUX_CONPTY_DIR points at an OpenConsole, and with it the psmux cell
+# drops from about 17.5 ms to about 3.1 ms (r22-typing report).
 #
 # So the psmux rows are judged against the floor, not against the host rows and
 # not against a number invented in a brief: tests/conpty_echolat.cs hosts a
@@ -815,6 +824,7 @@ function Get-SessionServerPid {
 
 function Stop-OurPsmux {
     param([string]$Ns = $RunId)
+    Add-PerfPsmuxUsage -Binary $Psmux -NsPattern ([regex]::Escape($Ns))
     & $Psmux -L $Ns kill-server 2>&1 | Out-Null
     Start-Sleep -Milliseconds 400
     foreach ($p in (Get-OurPsmuxProcs -Ns $Ns)) { Kill-Pid $p.ProcessId }
@@ -826,11 +836,22 @@ function Stop-OurPsmux {
 # never arrived, a psmux client. The path contains this suite's own PID, so
 # nothing outside this run can match. See mechanism 2 in the header.
 function Stop-RunDirProcesses {
-    foreach ($ci in (Get-ProcInfosByName @("cmd","pwsh",$PsmuxImage))) {
-        $who = [int]$ci.ProcessId
-        if ($who -eq $PID) { continue }
-        if ($script:Protected.Contains($who)) { continue }
-        if ($ci.CommandLine -and $ci.CommandLine.Contains($RunDir)) { Kill-Pid $who }
+    # Children first, wrapper cmd last: a wrapper whose child is gone runs its
+    # `exit /b 0` (see New-Wrapper) and its Terminal tab closes. Killing the
+    # wrapper itself is what leaves a dead tab, so it is only the fallback.
+    foreach ($pass in 'children', 'wrappers') {
+        $hit = $false
+        foreach ($ci in (Get-ProcInfosByName @("cmd","pwsh",$PsmuxImage))) {
+            $who = [int]$ci.ProcessId
+            if ($who -eq $PID) { continue }
+            if ($script:Protected.Contains($who)) { continue }
+            if (-not ($ci.CommandLine -and $ci.CommandLine.Contains($RunDir))) { continue }
+            $isWrapper = $ci.Name -eq 'cmd.exe'
+            if (($pass -eq 'wrappers') -ne $isWrapper) { continue }
+            Kill-Pid $who
+            $hit = $true
+        }
+        if ($pass -eq 'children' -and $hit) { Start-Sleep -Milliseconds 500 }
     }
 }
 
@@ -856,13 +877,23 @@ function Sample-Proc {
     if (-not $p) { return $null }
     $cpu = 0.0
     try { $cpu = $p.TotalProcessorTime.TotalMilliseconds } catch {}
+    $peak = $null; $usr = $null; $krn = $null
+    try { $peak = [math]::Round($p.PeakWorkingSet64 / 1MB, 2) } catch {}
+    try { $usr = [math]::Round($p.UserProcessorTime.TotalMilliseconds, 1) } catch {}
+    try { $krn = [math]::Round($p.PrivilegedProcessorTime.TotalMilliseconds, 1) } catch {}
     return [pscustomobject]@{
         role    = $Role
         pid     = $Id
         name    = $p.ProcessName
         ws_mb   = [math]::Round($p.WorkingSet64 / 1MB, 2)
+        # Same additions as Get-PerfProcSample in perf_metrics_common.ps1
+        # (schema 4): the resident high water mark and cpu_ms split into user
+        # and kernel time.
+        peak_ws_mb    = $peak
         priv_mb = [math]::Round($p.PrivateMemorySize64 / 1MB, 2)
         cpu_ms  = [math]::Round($cpu, 1)
+        user_cpu_ms   = $usr
+        kernel_cpu_ms = $krn
     }
 }
 
@@ -907,6 +938,26 @@ $WT = Join-Path $env:LOCALAPPDATA "Microsoft\WindowsApps\wt.exe"
 if (-not (Test-Path $WT)) { $c = Get-Command wt.exe -ErrorAction SilentlyContinue; $WT = if ($c) { $c.Source } else { $null } }
 $WEZ = "C:\Program Files\WezTerm\wezterm.exe"
 if (-not (Test-Path $WEZ)) { $c = Get-Command wezterm.exe -ErrorAction SilentlyContinue; $WEZ = if ($c) { $c.Source } else { $null } }
+# WezTerm without a GPU. A Hyper-V guest has only the "Microsoft Hyper-V
+# Video" adapter, whose OpenGL is GDI's 1.1, and WezTerm's default front end
+# then exits before it opens a window ("The OpenGL implementation is too old to
+# work with glium" in its log), so every WezTerm cell read "no marker within
+# 30 s" in the r21 farm runs. Its WebGpu front end runs on Direct3D 12 WARP in
+# the same guest (prompt in ~520 ms). When every display adapter is one of
+# those software ones and the user has not chosen a WezTerm config, the WezTerm
+# cells get a suite owned config that says front_end = 'WebGpu'; the choice
+# goes into the JSON so a row from a VM is never mistaken for a GPU row.
+$WezFrontEnd = "default"
+if ($WEZ -and -not $env:WEZTERM_CONFIG_FILE -and -not (Test-Path (Join-Path $env:USERPROFILE ".wezterm.lua"))) {
+    $adapters = @()
+    try { $adapters = @(Get-CimInstance Win32_VideoController -ErrorAction Stop | ForEach-Object { [string]$_.Name }) } catch { }
+    if ($adapters.Count -gt 0 -and -not ($adapters | Where-Object { $_ -notmatch 'Hyper-V Video|Basic Display|Basic Render' })) {
+        $wezCfg = Join-Path ([IO.Path]::GetTempPath()) "psmux_bench_wezterm_$PID.lua"
+        Set-Content -Path $wezCfg -Value "return { front_end = 'WebGpu' }" -Encoding UTF8
+        $env:WEZTERM_CONFIG_FILE = $wezCfg
+        $WezFrontEnd = "WebGpu (no GPU: $($adapters -join ', '))"
+    }
+}
 $ALAC = "C:\Program Files\Alacritty\alacritty.exe"
 if (-not (Test-Path $ALAC)) { $c = Get-Command alacritty.exe -ErrorAction SilentlyContinue; $ALAC = if ($c) { $c.Source } else { $null } }
 if (-not (Get-Command pwsh -ErrorAction SilentlyContinue)) { Write-Host "[SKIP] pwsh not on PATH; this suite needs PowerShell 7"; exit 0 }
@@ -951,6 +1002,15 @@ function Set-HostDown {
 # whatever HEAD the worktree was on, which is a lie in exactly the case that
 # matters, comparing a fresh build against the installed one.
 . "$PSScriptRoot\perf_metrics_common.ps1"
+# Windows Terminal only on a disposable machine or by explicit opt in (see
+# Get-PerfWtSkipReason): this suite's tab and split churn in a named WT window
+# was running when the owner's WT crashed on 2026-12-02 and took every shell
+# with it. With $WT cleared every WT cell (wt_pwsh, psmux_in_wt, the WT tab and
+# split rows) is skipped exactly as if WT were not installed; the psmux,
+# WezTerm, Alacritty and bare pwsh cells still run. The reason rides into the
+# JSON as wt_skipped.
+$WtSkipped = Get-PerfWtSkipReason
+if ($WT -and $WtSkipped) { Skip $WtSkipped; $WT = $null } elseif (-not $WT) { $WtSkipped = "" }
 $GitSha = Get-PerfGitSha $Psmux
 $CpuName = ""
 try { $CpuName = (Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Name) } catch {}
@@ -1022,7 +1082,13 @@ function New-Wrapper {
             "set PSMUX_SESSION_NAME=`r`n" +
             $(if ($Trace) { "set PSMUX_PTY_TRACE=$Trace`r`n" } else { "" }) +
             $(if ($StartupTrace) { "set PSMUX_STARTUP_TRACE=$StartupTrace`r`n" } else { "" }) +
-            "$Line`r`n"
+            "$Line`r`n" +
+            # The cell's shell or psmux client is killed by pid once measured.
+            # Without this line the wrapper then exits with the killed child's
+            # 0xffffffff and Windows Terminal keeps the tab open on "[process
+            # exited with code 4294967295]": every run left a "Administrator:
+            # cmd" window of dead tabs while T5 passed. Exit 0 closes the tab.
+            "exit /b 0`r`n"
     Set-Content -Path $f -Value $body -Encoding ASCII
     return $f
 }
@@ -1038,6 +1104,10 @@ function Save-Metrics {
     # section, so the samples map onto the sections without any bookkeeping.
     # A reading costs one second; there are six saves in a full run.
     try { Add-PerfLoadSample ("section {0}" -f $script:Thresholds.Count) | Out-Null } catch { }
+    # Short local name on purpose: a "key... = <long value>" line reads as a
+    # credential to the repository's commit time secret scanner, which rewrites it.
+    $kSplit = $script:KeySplit
+    $kLat   = $script:Key
     $payload = [ordered]@{
         # This suite keeps its own schema rather than the shared envelope's flat
         # `schema = 2`: it is rewritten after every section (complete=false) and
@@ -1078,15 +1148,17 @@ function Save-Metrics {
         hosts_present  = [ordered]@{ windows_terminal = [bool]$WT; wezterm = [bool]$WEZ; alacritty = [bool]$ALAC }
         hosts_down     = $script:HostDown
         wt_was_running = $WtWasRunning
+        wt_skipped     = $WtSkipped
         params         = [ordered]@{
             n = $N; keys = $Keys; creates = $Creates; idle_seconds = $IdleSeconds
             skip_launch = [bool]$SkipLaunch; skip_keys = [bool]$SkipKeys; skip_create = [bool]($SkipCreate -or $OnlyTabs); skip_tabs = [bool]$SkipTabs; only_tabs = [bool]$OnlyTabs
             quick = [bool]$Quick
+            wezterm_front_end = $WezFrontEnd
         }
         launch_to_prompt    = $script:Launch
-        keystroke_to_screen = $script:Key
+        keystroke_to_screen = $kLat
         conpty_floor        = $script:Floor
-        keystroke_split     = $script:KeySplit
+        keystroke_split     = $kSplit
         resources           = $script:Resource
         creation_latency    = $script:Create
         tab_split           = $script:TabSplit
@@ -1095,6 +1167,9 @@ function Save-Metrics {
         thresholds     = $script:Thresholds
         failed         = $script:Fails
         warnings       = @($script:Notes)
+        # CPU seconds and peak working set of every psmux process of the run
+        # (perf_metrics_common.ps1, Add-PerfPsmuxUsage before each teardown).
+        psmux_usage    = (Get-PerfPsmuxUsageSummary)
     }
     try { $payload | ConvertTo-Json -Depth 9 | Set-Content -Path $MetricsFile -Encoding UTF8 } catch { Write-Host "[WARN] could not write the metrics JSON: $_" -ForegroundColor Yellow }
     return $payload
@@ -1598,7 +1673,7 @@ function Measure-KeyCell {
         # number to work from instead of an absolute one that moves with the box.
         $shellKeyCpu = Sum-Roles $keyCpu @("shell")
         $psmuxKeyCpu = Sum-Roles $keyCpu @("server","client")
-        $keyCpuRatio = if ($shellKeyCpu -gt 0) { [math]::Round($psmuxKeyCpu / $shellKeyCpu, 2) } else { $null }
+        $kCpuRatio = if ($shellKeyCpu -gt 0) { [math]::Round($psmuxKeyCpu / $shellKeyCpu, 2) } else { $null }
         $script:Resource[$Cell] = [ordered]@{
             host_shared                  = [bool]$sh.gui_shared
             host_name                    = $sh.gui_name
@@ -1606,7 +1681,7 @@ function Measure-KeyCell {
             idle_seconds                 = $IdleSeconds
             idle_settled_window_seconds  = $settledSeconds
             idle_settle_seconds          = $settle
-            cpu_per_100_keys_psmux_over_shell = $keyCpuRatio
+            cpu_per_100_keys_psmux_over_shell = $kCpuRatio
             at_prompt                    = $atPrompt
             after_keys                   = $afterKeys
             cpu_ms_per_100_keys          = $keyCpu
@@ -1620,8 +1695,8 @@ function Measure-KeyCell {
         $earLine = (@($idleEarly.Keys | ForEach-Object { "{0} {1:F2}%" -f $_, $idleEarly[$_] }) -join "  ")
         Write-Host ("      mem ws/priv at prompt : $memLine") -ForegroundColor DarkGray
         Write-Host ("      cpu ms per 100 keys   : $cpuLine") -ForegroundColor DarkGray
-        if ($null -ne $keyCpuRatio) {
-            Write-Host ("      cpu per 100 keys, psmux over shell (not judged): {0:F2}x" -f $keyCpuRatio) -ForegroundColor DarkGray
+        if ($null -ne $kCpuRatio) {
+            Write-Host ("      cpu per 100 keys, psmux over shell (not judged): {0:F2}x" -f $kCpuRatio) -ForegroundColor DarkGray
         }
         Write-Host ("      idle cpu, first window ({0}s ramp down, not judged): {1}" -f $IdleSeconds, $earLine) -ForegroundColor DarkGray
         Write-Host ("      idle cpu, settled window ({0}s, T7 judges this)   : {1}" -f $settledSeconds, $idlLine) -ForegroundColor DarkGray

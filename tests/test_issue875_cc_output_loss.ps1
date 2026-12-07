@@ -78,14 +78,18 @@ function Test-Burst([string]$name, [string]$session, [int]$readDelay) {
     & $PSMUX -L $ns -f (Join-Path $work 'test.conf') new-session -d -s $session -x 80 -y 24 "powershell -NoProfile -ExecutionPolicy Bypass -File `"$writer`" 3" 2>&1 | Out-Null
     $client = Start-Cc $session
     $out = Join-Path $work "$session.out"
-    $file = [IO.FileStream]::new($out, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+    # Unbuffered (a buffer size of 1), so each write of the copy below is in
+    # the file at once and nothing here has to flush it. A FileStream is not
+    # thread safe: the copy writes on a pool thread, and a Flush from this
+    # thread while it did dropped or doubled tens to thousands of bytes of
+    # the recording, which read as %output lines lost or out of order.
+    $file = [IO.FileStream]::new($out, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite, 1)
     # $readDelay seconds without reading: the burst starts at 3 s.
     if ($readDelay -gt 0) { Start-Sleep -Seconds $readDelay }
     $copy = $client.StandardOutput.BaseStream.CopyToAsync($file)
     $deadline = (Get-Date).AddSeconds(40)
     do {
         Start-Sleep -Milliseconds 500
-        $file.Flush()
         $rd = [IO.FileStream]::new($out, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite); $done = ([IO.StreamReader]::new($rd)).ReadToEnd() -match "BURST-DONE"; $rd.Close()
     } while (-not $done -and (Get-Date) -lt $deadline)
     Start-Sleep -Milliseconds 500
@@ -152,6 +156,10 @@ try {
     $stream = $c.StandardOutput.BaseStream
     $pending = $stream.ReadAsync($buf, 0, $buf.Length)
     $lat = @()
+    # The Windows 10 inbox console host ends a full row with CR LF instead of
+    # letting it wrap, so the token typed across column 80 comes as
+    # `QQ\015\012014Q` (measured on 19045). There the check joins that break.
+    $inboxConhost = [Environment]::OSVersion.Version.Build -lt 22000 -and -not $env:PSMUX_CONPTY_DIR
     Start-Sleep -Milliseconds 1500
     for ($i = 0; $i -lt 25; $i++) {
         $tok = 'Q{0:d3}Q' -f $i
@@ -164,7 +172,9 @@ try {
                 if ($n -le 0) { break }
                 [void]$acc.Append([Text.Encoding]::ASCII.GetString($buf, 0, $n))
                 $pending = $stream.ReadAsync($buf, 0, $buf.Length)
-                if ($acc.ToString() -match "(?m)^%output %\d+ [^\r\n]*$tok") { $got = $true; break }
+                $seen = $acc.ToString()
+                if ($inboxConhost) { $seen = $seen.Replace('\015\012', '') }
+                if ($seen -match "(?m)^%output %\d+ [^\r\n]*$tok") { $got = $true; break }
             }
         }
         if ($got) { $lat += $sw.Elapsed.TotalMilliseconds }

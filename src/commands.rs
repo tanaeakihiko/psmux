@@ -800,7 +800,7 @@ fn show_output_popup(app: &mut AppState, title: &str, output: String) {
         process: None,
         width: width.min(120),
         height,
-        close_on_exit: false,
+        close: Default::default(),
         popup_pane: None,
         scroll_offset: 0,
     };
@@ -3731,7 +3731,6 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
                     return Ok(());
                 }
             };
-            let close_on_exit = req.close_on_exit > 0;
             // Resolve percentage dimensions against the window area the
             // server knows, else the local terminal (#154).
             let area = if app.last_window_area.width > 0 && app.last_window_area.height > 0 {
@@ -3740,7 +3739,7 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
                 crossterm::terminal::size().unwrap_or((120, 40))
             };
             let session_name = if app.session_name.is_empty() { "1".to_string() } else { app.session_name.clone() };
-            crate::popup::open_display_popup(app, req, area, close_on_exit, false, &session_name);
+            crate::popup::open_display_popup(app, req, area, false, &session_name);
         }
         "resize-pane" | "resizep" => {
             if parts.iter().any(|p| *p == "-Z") {
@@ -4046,12 +4045,11 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
                 }
                 if crate::server::shared::in_shared_server_process() {
                     // The shared server (#798, PSMUX_SERVER_MODE=shared only)
-                    // refuses CtrlReq::RenameSession on its listener, so its
-                    // sessions are renamed here, in memory, exactly as before
-                    // the default mode's fix below.
-                    app.session_name = name.to_string();
+                    // serves CtrlReq::RenameSession on its listener since
+                    // round 22 (the registry rename), so the name must still
+                    // be the old one when it runs, as below.
                     if let Some(port) = app.control_port {
-                        let _ = send_control_to_port(port, &format!("rename-session {}\n", crate::util::quote_arg(name)), &app.session_key);
+                        let _ = send_control_to_port(port, &format!("rename-session -- {}\n", crate::util::quote_arg(name)), &app.session_key);
                     }
                 } else if let Some(port) = app.control_port {
                     // The server's rename moves the registry files from the
@@ -4070,7 +4068,9 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
                 let _ = send_control_to_port(port, &format!("{}\n", cmd), &app.session_key);
             } else {
                 let layout = parts.get(1).unwrap_or(&"tiled");
-                crate::layout::apply_layout(app, layout);
+                if let Err(e) = crate::layout::apply_layout(app, layout) {
+                    app.status_message = Some((e, Instant::now(), None));
+                }
             }
         }
         "next-layout" => {
@@ -4201,8 +4201,57 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
             // above; one that does not is tmux's error, read from the same
             // getopt walk so `-tD` and `D:1` are covered (#938). tmux names
             // only the session part (cmd-find.c:1258), and `A:1` is this
-            // session. `-a` is left as it was.
-            if !own_flag_set(parts[0], &parts[1..], 'a') {
+            // session.
+            //
+            // tmux's flags (cmd-kill-session.c, `aCgf:t:`): -f needs -a and
+            // no -C; -C clears the alert flags of the session's windows and
+            // ends nothing; -a ends every OTHER session, keeping the target.
+            // The last two used to end this session.
+            let filter = own_flag_value(parts[0], &parts[1..], 'f');
+            let flag_a = own_flag_set(parts[0], &parts[1..], 'a');
+            let flag_c = own_flag_set(parts[0], &parts[1..], 'C');
+            if filter.is_some() && (!flag_a || flag_c) {
+                app.status_message = Some(("-f only valid with -a".to_string(), Instant::now(), None));
+                return Ok(());
+            }
+            if flag_c {
+                for w in app.windows.iter_mut() {
+                    w.activity_flag = false;
+                    w.bell_flag = false;
+                    w.silence_flag = false;
+                }
+                return Ok(());
+            }
+            if flag_a {
+                // The kept session by its exact name, resolved here as every
+                // other target of this session (prefix, pattern, `$id`); the
+                // server's connection arm does the ending, off this loop.
+                let keep = match own_target_flag(parts[0], &parts[1..]) {
+                    None => app.session_name.clone(),
+                    Some(target) => {
+                        let spec = target.split(':').next().unwrap_or(target);
+                        match resolve_named_session(app, spec) {
+                            NamedSession::Own => app.session_name.clone(),
+                            NamedSession::Other(name) => name,
+                            NamedSession::Missing => {
+                                let shown = crate::cli::strip_exact_match_prefix(spec);
+                                app.status_message = Some((format!("can't find session: {}", shown), Instant::now(), None));
+                                return Ok(());
+                            }
+                        }
+                    }
+                };
+                let mut line = format!("kill-session -a -t {}", crate::util::quote_arg(&format!("={}", keep)));
+                if let Some(f) = filter {
+                    line.push_str(&format!(" -f {}", crate::util::quote_arg(f)));
+                }
+                line.push('\n');
+                if let Some(port) = app.control_port {
+                    let _ = send_control_to_port(port, &line, &app.session_key);
+                }
+                return Ok(());
+            }
+            {
                 if let Some(target) = own_target_flag(parts[0], &parts[1..]) {
                     let spec = target.split(':').next().unwrap_or(target);
                     if resolve_named_session(app, spec) != NamedSession::Own {
@@ -4212,6 +4261,8 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
                     }
                 }
             }
+            // #798: `-g` in the shared server ends the group too; no op anywhere else.
+            crate::server::shared::note_group_kill(&app.session_name, &parts[1..]);
             if let Some(port) = app.control_port {
                 let _ = send_control_to_port(port, "kill-session\n", &app.session_key);
             }
@@ -4820,6 +4871,8 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
             // Already running
         }
         "new-session" | "new" => {
+            // #798: `new-session -t` inside the shared server; false anywhere else.
+            if crate::server::shared::new_grouped_session_inside(app, &parts) { return Ok(()); }
             // Issue #200: create a new session from inside a running session.
             // Parse flags: -s name, -d (detached), -n windowname, -c startdir, -e env
             let mut session_name: Option<String> = None;
@@ -5343,6 +5396,10 @@ mod tests_pane_content_box_drawing;
 mod tests_copy_line_numbers_render;
 
 #[cfg(test)]
+#[path = "../tests-rs/test_copy_cursor_past_end_render.rs"]
+mod tests_copy_cursor_past_end_render;
+
+#[cfg(test)]
 #[path = "../tests-rs/test_floating_render.rs"]
 mod tests_floating_render;
 
@@ -5461,3 +5518,7 @@ mod tests_run_shell_store_fallback;
 #[cfg(test)]
 #[path = "../tests-rs/test_clipboard_paste_hold.rs"]
 mod tests_clipboard_paste_hold;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue1080_bind_key_attached_table.rs"]
+mod tests_issue1080_bind_key_attached_table;

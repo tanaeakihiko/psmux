@@ -206,6 +206,8 @@ The `#{window_zoomed_flag}` format variable is correctly maintained during zoom/
 
 `capture-pane -p` correctly outputs pane content to stdout, enabling scripts and integrations (including Claude Code agent team coordination) to read pane state.
 
+On Windows 10 (build 19045) the inbox console host ends a full row with CR LF instead of letting it wrap, so psmux never sees a wrapped line there: `capture-pane -J` joins nothing, and copy mode takes each row as a line of its own (end-of-line, start-of-line, the word motions and `select-word`), as tmux does with rows broken that way. With `PSMUX_CONPTY_DIR` the pane runs on OpenConsole, which wraps.
+
 ### Split Window Percentage
 
 `split-window -p <percent>` correctly creates splits at the specified percentage instead of defaulting to 50/50.
@@ -246,9 +248,13 @@ A command with no `-t` reaches the session with the most recent activity, the sa
 
 `send-keys -H 68 69` writes single bytes to the pane, byte exact. `send-paste` takes a base64 payload at the CLI, so multi line text with quotes and semicolons is delivered as one bracketed paste and can never be misread as a second command.
 
+On Windows 10 (build 19045) the inbox console host turns an LF inside a bracketed paste into CR before the program reads it, so `paste-buffer -p -r` hands the program CR there, where tmux keeps the LF. Without the brackets, `paste-buffer -r` keeps the LF. Through OpenConsole (`PSMUX_CONPTY_DIR`) the LF arrives inside the brackets too.
+
 ### UTF-8 and CJK Support
 
 Multi-byte UTF-8 characters (box-drawing, emoji, CJK text) render correctly in panes. Pasting CJK text no longer crashes the session. Japanese and Korean IME input is handled with minimal latency (the paste-detection heuristic was tuned to avoid misidentifying rapid IME bursts).
+
+On Windows 10 (build 19045) the inbox console host hands psmux some characters outside the Basic Multilingual Plane as U+FFFD when a program prints them in a long line (two of a line of 60 U+1F600, for instance), so the pane shows the replacement character for those. Through OpenConsole (`PSMUX_CONPTY_DIR`) every character arrives.
 
 Emoji clusters take the columns tmux gives them (#749). A ZWJ sequence such as a family, an emoji with a skin tone modifier, a flag spelled with two regional indicators, and a character followed by the variation selector U+FE0F each occupy one cell two columns wide, so `U+1F468 ZWJ U+1F469 ZWJ U+1F467 ZWJ U+1F466` moves the cursor two columns, not eight. The rules are tmux's `utf8_should_combine` (utf8-combined.c) and `screen_write_combine` (screen-write.c), including tmux's 32 byte limit on one cell, and command prompts count columns with the same rule. Windows Terminal, VS Code, JetBrains, WezTerm, Alacritty, ConEmu and conhost draw these sequences as one glyph too; mintty is the known outlier and draws the parts separately.
 
@@ -259,6 +265,12 @@ What a pane's program erases or moves away is left blank in the current backgrou
 One place follows the console hosts, which agree with each other, rather than tmux: when text wraps at the bottom of the scroll region, the line scrolled in takes the current background. tmux leaves that line in the default colours.
 
 The inbox conhost does all of this itself and hands psmux the result. Through OpenConsole (`PSMUX_CONPTY_DIR`) psmux reads the sequences.
+
+### Hyperlinks Through an Attribute Reset (OSC 8)
+
+An OSC 8 hyperlink is not a graphic rendition, so SGR 0 (`ESC [ 0 m`, `ESC [ m`, `ESC [ 1 ; 0 m` and the like) resets the colours and attributes and leaves the link alone. Only OSC 8 itself ends the link, or a full reset (`ESC c`). tmux keeps the link the same way, and so do both console hosts: the inbox conhost even writes its own `ESC [ m` inside a link when the colour goes back to the default.
+
+One form follows the console hosts rather than tmux 3.8: tmux ends the link at an `ESC [ m` with no parameter, which psmux keeps as it keeps `ESC [ 0 m`.
 
 ### Window-scoped Options
 
@@ -424,6 +436,38 @@ The inbox conhost keeps the region and origin mode to itself and hands psmux the
 
 The inbox conhost differs from tmux on purpose: it drops a pane's sixel before psmux sees it, so reporting colour registers there would describe images nothing can draw. A query with more than three parameters gets no reply, as in tmux. psmux reads a parameter as at most 65535, where tmux reads up to `INT_MAX`.
 
+### Cursor Style Query (DECRQSS)
+
+`DCS $ q SP q ST` asks the terminal for the cursor style. psmux answers it as tmux's `input_handle_decrqss` does: the style the program set with DECSCUSR (`CSI n SP q`), 1 to 6, or, when it set none or set 0, the number `cursor-style` gives, 0 for `default`. `CSI ? 12 h` and `l` turn the blink of a shape on and off. RIS and `respawn-pane` keep the shape and drop the blink, and `clear-history` keeps both. Any other setting asked this way (SGR, DECSTBM and the rest) gets `DCS 0 $ r ST`, a setting the terminal does not report, as in tmux.
+
+| Pane's console host | Cursor style | Any other setting |
+|---|---|---|
+| OpenConsole (`PSMUX_CONPTY_DIR`) | `DCS 1 $ r n SP q ST`, from psmux | `DCS 0 $ r ST`, from psmux |
+| Inbox conhost, build 26300 | `DCS 0 $ r ST`, the host's own | the host's own answer: it reports SGR, DECSTBM and DECSCA |
+| Inbox conhost, build 19045 (Windows 10) | no reply | no reply |
+
+The inbox conhost never passes DECRQSS on, so psmux cannot answer there. The Windows 10 one does not know it either: it drops the `DCS` and the `ST` and shows the rest, `$ q SP q`, as text.
+
+The reply differs from tmux's in one place. tmux writes `DCS 1 $ r SP q n SP q ST`, with the query's own `SP q` before the number. The VT510's DECRPSS reply carries "all the characters in the control function, except the CSI", so for `CSI 2 SP q` it is `DCS 1 $ r 2 SP q ST`, and a program that reads it that way, psmux's own client among them, reads tmux's form as an empty number, so as 0. psmux writes the standard form, with the same number tmux picks. `cursor-style` is one value for the whole server in psmux, so a pane's own `set -p cursor-style` is refused rather than answered.
+
+### Mode Query (DECRQM)
+
+`CSI ? n $ p` asks the terminal whether private mode `n` is set, and `CSI n $ p` the same for an ANSI mode. psmux answers as tmux does, `CSI ? n ; v $ y` with `v` 1 for set, 2 for reset, 4 for permanently reset and 0 for a mode it does not know, and answers each query with the mode as it stood where the query was, so a mode set, asked about and reset in one write is answered as set.
+
+| Mode | Answer |
+|---|---|
+| 1, 6, 7, 25, 47, 1000, 1002, 1003, 1005, 1006, 1047, 1049, 2004 | 1 or 2 |
+| 3 (DECCOLM) | 4, as in tmux |
+| 12 (cursor blink) | the blink of the shape the program set with DECSCUSR, or of `CSI ? 12 h` and `l`; with neither, the blink of `cursor-style` (1 for the `blinking-` styles) |
+| 1004 (focus reporting) | whether the program turned it on (see below) |
+| 2026 (synchronized output) | 1 while an update is open, else 2. psmux reads it once for each read of the pane's output, so this one is answered as it stands at the end of the read |
+| 2031 (theme updates) | 0, where tmux answers 1 or 2, because psmux sends no theme change notification |
+| ANSI 4 (IRM) | 1 or 2 |
+
+The console host under a pane turns focus reporting on for itself, in the same output as the program's: beside its `CSI ? 9001 h` when the pane starts and after RIS, and with OpenConsole right after the program turns the mode off. psmux does not count a `CSI ? 1004 h` written there, so the answer is the program's. A program that writes `CSI ? 9001 h` itself right after its `CSI ? 1004 h`, with no other `CSI ? ...` between, is taken for the host.
+
+The inbox conhost of build 26300 answers DECRQM itself and never passes it on, so there psmux answers only on OpenConsole (`PSMUX_CONPTY_DIR`). The Windows 10 one (build 19045) passes the query on, and psmux answers it, but that host keeps some mode changes to itself. psmux's answer there is right for 7, 1004, 2004, 2031 and IRM, whose changes reach psmux in order, and wrong for 1, 6, 12, 25, 1000 and 1049, measured: the host keeps their changes to itself, or, for 25, mixes them with its own. It also passes the query on only when it next draws, so a program that writes nothing after the query gets the answer only then.
+
 ### Tab Stops (HTS, TBC, CBT, HPA)
 
 Each pane keeps a table of tab stops, every 8 columns to begin with, which `#{pane_tabs}` lists, as tmux keeps `s->tabs`:
@@ -497,6 +541,7 @@ A program that sees `TMUX` set may wrap a sequence meant for the outer terminal 
 - **`on` and `all` forward the unescaped body raw to attached terminals.** `on` forwards from visible panes in the active window (respecting zoom), `all` from any pane of the session. The pane screen never interprets the body. Delivery is consume-once and survives frame coalescing; raw writes invalidate the client screen cache. A pane's own unwrapped notification OSCs (OSC 9, 99, 777, 9001) are never forwarded, as in tmux: wrap them in a passthrough. See [design/allow-passthrough-forwarding.md](design/allow-passthrough-forwarding.md) for bounds.
 - psmux keeps the option per server, not per window or pane as tmux does, and a change with `set -g allow-passthrough` applies to panes that already exist.
 - The inbox Windows console host can consume ST-terminated wrappers or unwrap their contents before psmux receives them. BEL-terminated OSC wrappers can arrive with their closing `ESC \` missing (#1026). psmux ends such a passthrough at the program's next escape sequence, or at text that follows the wrapped sequence's BEL, so the output after it is never swallowed. A passthrough still open after 5 seconds is ended at the next output, as tmux's parser returns to ground after 5 seconds.
+- The Windows 10 inbox console host (build 19045) unwraps every passthrough itself: it drops `ESC P` and the closing `ESC \`, prints `tmux;` as text, hands psmux an inner sequence that ends with BEL (or a CSI) ahead of the text, and drops one that ends with `ESC \`. psmux never sees the wrapper there, so `off` cannot drop it, and a wrapped OSC 52 that ends with BEL copies under the `set-clipboard` rules as an unwrapped one does. With `PSMUX_CONPTY_DIR` (OpenConsole) the wrapper reaches psmux as the program wrote it.
 - Control mode clients (`-CC`) get the wrapped sequence unwrapped in `%output` whatever the option says (#1026), since a control client is the outer terminal.
 
 ### `kill-server` with Multiple Sockets
@@ -527,7 +572,7 @@ To get tmux-style survival for intentionally backgrounded processes, opt out wit
 set -g @kill-descendants off
 ```
 
-Explicit `kill-pane`, `kill-window`, and `kill-session` always terminate the pane's full process tree regardless of this option. See the Dead Panes section in [configuration.md](configuration.md) for details.
+Explicit `kill-pane`, `kill-window`, `kill-session` and `kill-server` always terminate the pane's full process tree regardless of this option. If the server crashes, every pane's tree ends with it, as tmux's panes get SIGHUP; only a program started with `Start-Process` from the Store pwsh runs outside that tree and survives. See the Background Processes section in [configuration.md](configuration.md) for details.
 
 ### `default-terminal`: keep `xterm-256color` on Windows
 

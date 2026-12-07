@@ -3,7 +3,7 @@ use ratatui::layout::Rect;
 
 /// Compute tmux's 16-bit rotating checksum over the layout body.
 /// Matches `layout_checksum()` in tmux's layout-custom.c.
-fn layout_checksum(s: &str) -> u16 {
+pub(crate) fn layout_checksum(s: &str) -> u16 {
     let mut csum: u16 = 0;
     for b in s.bytes() {
         csum = (csum >> 1) | ((csum & 1) << 15);
@@ -340,6 +340,23 @@ pub fn format_end(timestamp: i64, cmd_number: u64) -> String {
 /// Format the %error footer for a failed command response.
 pub fn format_error(timestamp: i64, cmd_number: u64) -> String {
     format!("%error {} {} 1", timestamp, cmd_number)
+}
+
+/// The guard lines with tmux's flags field (cmd-queue.c cmdq_guard): 1 for a
+/// command the control client sent, 0 for one it did not wait for, such as
+/// the branch of an `if-shell -b` (#1088).
+pub fn format_begin_flags(timestamp: i64, cmd_number: u64, flags: u8) -> String {
+    format!("%begin {} {} {}", timestamp, cmd_number, flags)
+}
+
+/// `%end` with the guard flags (see [`format_begin_flags`]).
+pub fn format_end_flags(timestamp: i64, cmd_number: u64, flags: u8) -> String {
+    format!("%end {} {} {}", timestamp, cmd_number, flags)
+}
+
+/// `%error` with the guard flags (see [`format_begin_flags`]).
+pub fn format_error_flags(timestamp: i64, cmd_number: u64, flags: u8) -> String {
+    format!("%error {} {} {}", timestamp, cmd_number, flags)
 }
 
 // The reply to the command on the control client's own command line

@@ -1,3 +1,5 @@
+# Issue #1109: clear-history keeps the screen; -H removes the links.
+#
 # clear-history frees the pane's history and nothing else, as tmux does:
 # cmd-capture-pane.c:424-430 leaves every mode, calls
 # grid_clear_history(wp->base.grid) (grid.c:515-525, which only trims the
@@ -156,6 +158,18 @@ function Run-Route($route) {
     Start-Sleep -Milliseconds 600
     Check "${route}: -t, the target's history_size" (Fmt $ids[0] '#{history_size}') '0'
     Check "${route}: -t, the active pane keeps its history" ([int](Fmt $ids[1] '#{history_size}') -gt 0) 'True'
+
+    # 4b. The cluster -Ht is -H -t, as tmux's getopt reads it; the CLI used to
+    # drop both and clear the active pane.
+    $t = NewWindow 'main'
+    P split-window -t $t "pwsh -NoProfile -File `"$App`" main" | Out-Null
+    Start-Sleep -Milliseconds 3500
+    $ids = @(P list-panes -t $t -F '#{pane_id}')
+    P select-pane -t $ids[1] | Out-Null
+    P clear-history -Ht $ids[0] | Out-Null
+    Start-Sleep -Milliseconds 600
+    Check "${route}: -Ht, the target's history_size" (Fmt $ids[0] '#{history_size}') '0'
+    Check "${route}: -Ht, the active pane keeps its history" ([int](Fmt $ids[1] '#{history_size}') -gt 0) 'True'
 
     # 5. -H, in what the client draws.
     foreach ($h in @($false, $true)) {
