@@ -1322,13 +1322,13 @@ fn lookup_option(name: &str, app: &AppState) -> Option<String> {
     if crate::server::option_catalog::is_valid_option_name(name) {
         return Some(crate::server::options::get_option_value(app, name));
     }
-    // Not an option: user_options (plugins store @cpu_percentage etc.), then
-    // the environment, then the @name fallback for plugin compat (format
+    // Not an option: the built in options kept as text, the environment,
+    // then the @name fallback for plugin compat (format
     // strings use #{cpu_percentage} without the @ prefix).
-    app.user_options.get(name).cloned()
+    app.builtin_text_options.get(name).cloned()
         .or_else(|| app.environment.get(name).cloned())
         .or_else(|| app.env_scopes.hidden_value(name))
-        .or_else(|| app.user_options.get(&format!("@{}", name)).cloned())
+        .or_else(|| app.global_session_user_options.get(&format!("@{}", name)).cloned())
 }
 
 // ─────────────────── comparison operators ─────────────────────────

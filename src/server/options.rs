@@ -276,8 +276,9 @@ pub(crate) fn is_global_window_user_write(window_flag: bool, global_flag: bool, 
 /// Which table a `show-options <@name>` query reads (options_scope_from_flags).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum UserOptionTable {
-    /// No `-w`/`-p`: the session table (psmux's one `user_options` map, which
-    /// also holds the global session values).
+    /// No `-w`/`-p`: the session table (psmux's one
+    /// `global_session_user_options` map, which holds the server and the
+    /// session values too).
     Session,
     /// `-w`: the target window's own table; with `-A` (`inherited`) its
     /// parent, the global window table, too.
@@ -300,7 +301,7 @@ pub(crate) fn lookup_user_option(
     // `@u[0]` reads @u (option_catalog::read_name).
     let name = crate::server::option_catalog::read_name(name);
     match table {
-        UserOptionTable::Session => app.user_options.get(name).map(|v| (v.clone(), false)),
+        UserOptionTable::Session => app.global_session_user_options.get(name).map(|v| (v.clone(), false)),
         UserOptionTable::GlobalWindow => {
             app.global_window_user_options.get(name).map(|v| (v.clone(), false))
         }
@@ -1085,7 +1086,7 @@ pub(crate) fn scope_session_listing(app: &AppState, text: &str, global: bool, ma
 
 /// Effective value of an option that is stored empty or not stored at all.
 ///
-/// Several options live in `user_options` (or are simply left blank at startup)
+/// Several options live in `builtin_text_options` (or are simply left blank at startup)
 /// and the code that consumes them substitutes a built-in when the entry is
 /// missing. `show-options` has to report that built-in, otherwise it tells the
 /// user an option is unset when the feature is demonstrably active, and
@@ -1109,13 +1110,13 @@ fn effective_when_unset(name: &str) -> Option<&'static str> {
         "copy-mode-current-match-style" => "bg=magenta,fg=black",
         "copy-mode-mark-style" => "bg=red,fg=black",
         // tmux options-table.c:402 and :411 (#846). Stored as text in
-        // user_options; a missing entry is the tmux default.
+        // builtin_text_options; a missing entry is the tmux default.
         "extended-keys" => "off",
         // tmux options-table.c:440, `default_num = 1`.
         "get-clipboard" => "buffer",
         "extended-keys-format" => "xterm",
         // tmux options-table.c:439, INPUT_BUF_DEFAULT_SIZE. Stored as text in
-        // user_options like extended-keys; the parsers read the number.
+        // builtin_text_options like extended-keys; the parsers read the number.
         "input-buffer-size" => "1048576",
         // tmux server_client_get_key_table: unset or empty is root.
         "key-table" => "root",
@@ -1254,7 +1255,7 @@ pub(crate) fn get_option_value(app: &AppState, name: &str) -> String {
         "main-pane-width" => app.main_pane_width.clone(),
         "main-pane-height" => app.main_pane_height.clone(),
         // tmux options-table.c default "0" (the main pane decides).
-        "other-pane-width" | "other-pane-height" => app.user_options.get(name).cloned().unwrap_or_else(|| "0".to_string()),
+        "other-pane-width" | "other-pane-height" => app.builtin_text_options.get(name).cloned().unwrap_or_else(|| "0".to_string()),
         n if is_stored_array_option(n) => array_option_value(app, n),
         n if crate::command_alias::is_alias_option(n) => {
             crate::command_alias::read(&app.command_aliases).value(n)
@@ -1266,25 +1267,28 @@ pub(crate) fn get_option_value(app: &AppState, name: &str) -> String {
         "claude-code-fix-tty" => if app.claude_code_fix_tty { "on".into() } else { "off".into() },
         "claude-code-force-interactive" => if app.claude_code_force_interactive { "on".into() } else { "off".into() },
         "session-group" => app.session_group.clone().unwrap_or_default(),
-        // Stored as text in user_options. An empty value is a real one (the
+        // Stored as text in builtin_text_options. An empty value is a real one (the
         // dead pane gets no text), so only a missing entry is tmux's default
         // (options-table.c:1713); the empty check below must not see it.
         "remain-on-exit-format" => {
             return app
-                .user_options
+                .builtin_text_options
                 .get(name)
                 .cloned()
                 .unwrap_or_else(|| crate::server::option_catalog::REMAIN_ON_EXIT_FORMAT_DEFAULT.to_string());
         }
         "scroll-on-clear" => {
-            return app.user_options.get(name).cloned().unwrap_or_else(|| "on".to_string());
+            return app.builtin_text_options.get(name).cloned().unwrap_or_else(|| "on".to_string());
         }
         "cursor-colour" => {
-            return app.user_options.get(name).cloned().unwrap_or_default();
+            return app.builtin_text_options.get(name).cloned().unwrap_or_default();
         }
         _ => {
-            // Check user_options first (@-prefixed), then environment
-            app.user_options.get(name).cloned()
+            // A built in option kept as text, a @user option, then the
+            // environment.
+            app.builtin_text_options.get(name)
+                .or_else(|| app.global_session_user_options.get(name))
+                .cloned()
                 .or_else(|| app.environment.get(name).cloned())
                 .or_else(|| app.env_scopes.hidden_value(name))
                 .unwrap_or_default()
@@ -1609,7 +1613,7 @@ pub(crate) fn reset_option_to_default(app: &mut AppState, option: &str) {
     // does not exist. `-o` tests user options by key presence, so an entry
     // left holding "" would read as set for ever.
     if key.starts_with('@') {
-        app.user_options.remove(key);
+        app.global_session_user_options.remove(key);
         return;
     }
 
@@ -1627,7 +1631,7 @@ pub(crate) fn reset_option_to_default(app: &mut AppState, option: &str) {
     // Drop any stored override first. Options whose default is represented by
     // a missing entry are fully restored by removal; applying their catalog
     // default would turn an unset option back into an explicit override.
-    app.user_options.remove(key);
+    app.builtin_text_options.remove(key);
     if key == "extended-keys" {
         vt100::set_extended_keys_option(0);
     }
@@ -1839,15 +1843,15 @@ pub(crate) fn apply_set_option(
             }
         }
         "remain-on-exit-format" => {
-            app.user_options.insert(option.to_string(), value.to_string());
+            app.builtin_text_options.insert(option.to_string(), value.to_string());
         }
         "scroll-on-clear" => {
-            app.user_options.insert(option.to_string(), value.to_string());
+            app.builtin_text_options.insert(option.to_string(), value.to_string());
             app.scroll_on_clear.changed();
         }
         "cursor-colour" => {
             crate::cursor_colour::validate(value)?;
-            app.user_options.insert(option.to_string(), value.to_string());
+            app.builtin_text_options.insert(option.to_string(), value.to_string());
             app.cursor_colour.changed();
         }
         "destroy-unattached" => { app.destroy_unattached = matches!(value, "on" | "true" | "1" | "yes"); }
@@ -2008,7 +2012,7 @@ pub(crate) fn apply_set_option(
             // Kept as text for `show`, and handed to the pane parsers, which
             // consult it when an application asks for a key mode exactly as
             // tmux's input.c reads `global_options` (issue #860).
-            app.user_options.insert(option.to_string(), value.to_string());
+            app.builtin_text_options.insert(option.to_string(), value.to_string());
             vt100::set_extended_keys_option(extended_keys_option_number(value));
         }
         "input-buffer-size" => {
@@ -2017,7 +2021,7 @@ pub(crate) fn apply_set_option(
             // (input.c); tmux's options.c calls input_set_buffer_size the
             // same way when the option changes.
             if let Ok(bytes) = value.trim().parse::<usize>() {
-                app.user_options.insert(option.to_string(), value.to_string());
+                app.builtin_text_options.insert(option.to_string(), value.to_string());
                 vt100::set_input_buffer_size(bytes);
             }
         }
@@ -2025,7 +2029,7 @@ pub(crate) fn apply_set_option(
             // Store @user-options in dedicated map (NOT environment) to avoid
             // leaking into child shell env vars (#105).
             if option.starts_with('@') {
-                app.user_options.insert(option.to_string(), value.to_string());
+                app.global_session_user_options.insert(option.to_string(), value.to_string());
             } else if option == "default-terminal" {
                 // tmux sets the TERM env var from this option (#137)
                 app.environment.insert("TERM".to_string(), value.to_string());
@@ -2035,7 +2039,7 @@ pub(crate) fn apply_set_option(
                 // `show` reads it back as tmux would. Never the environment,
                 // whatever the spelling: an option is not a shell variable
                 // (#137 for hyphenated names, #846 for plain ones).
-                app.user_options.insert(option.to_string(), value.to_string());
+                app.builtin_text_options.insert(option.to_string(), value.to_string());
             } else {
                 // tmux options_match finds no table entry and refuses the
                 // name: cmd-set-option.c:269 "invalid option: %s" (#846).
@@ -2250,8 +2254,8 @@ pub(crate) fn apply_set_pane_option(
 /// chain is the window's table and then `global_w_options`, and only then
 /// through the session's table and `global_s_options` (format.c format_find).
 /// psmux keeps the same order: the pane, the window (`setw @name`), the global
-/// window table (`set -gw @name`), then `user_options`, which holds both the
-/// session and the global session values (a psmux server holds one session).
+/// window table (`set -gw @name`), then `global_session_user_options`, which
+/// holds both the session and the global session values (a psmux server holds one session).
 pub(crate) fn pane_user_option(
     app: &AppState,
     window: Option<&crate::types::Window>,
@@ -2269,7 +2273,7 @@ pub(crate) fn pane_user_option(
     if let Some(value) = app.global_window_user_options.get(name) {
         return Some(value.clone());
     }
-    app.user_options.get(name).cloned()
+    app.global_session_user_options.get(name).cloned()
 }
 
 /// Body of `show-options -p [-A]` for one pane.

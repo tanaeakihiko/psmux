@@ -4,7 +4,7 @@
 // The option existed everywhere except in `parse_option_value`: the server's
 // set-option honoured it, the catalog described it and the repeat window in
 // src/input.rs consumed it, but a `.tmux.conf` line fell through to the
-// hyphenated catch-all, so the value landed in `user_options`, the parser
+// hyphenated catch-all, so the value landed in `builtin_text_options`, the parser
 // warned, and `repeat_time_ms` kept its 500 ms default. The reporter's
 // `repeat-time 0` therefore never disabled `bind-key -r` repeat.
 //
@@ -53,8 +53,8 @@ fn config_does_not_stash_repeat_time_in_user_options() {
     let mut app = mock_app();
     parse_option_value(&mut app, "repeat-time", "250", true);
     assert!(
-        !app.user_options.contains_key("repeat-time"),
-        "repeat-time must be a real option, not a user_options passthrough"
+        !app.builtin_text_options.contains_key("repeat-time"),
+        "repeat-time must be a real option, not a builtin_text_options passthrough"
     );
 }
 

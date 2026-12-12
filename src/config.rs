@@ -2161,7 +2161,7 @@ fn parse_set_option(app: &mut AppState, line: &str, window_command: bool) {
     // existing value wins.
     if only_if_unset {
         let already_set = if key.starts_with('@') {
-            app.user_options.contains_key(key)
+            app.global_session_user_options.contains_key(key)
         } else {
             app.user_set_options.contains(key)
         };
@@ -2423,7 +2423,7 @@ pub fn parse_option_value(app: &mut AppState, key: &str, value: &str, _is_global
         "set-titles-string" => {
             app.set_titles_string = value.to_string();
         }
-        "status-keys" => { app.user_options.insert(key.to_string(), value.to_string()); }
+        "status-keys" => { app.builtin_text_options.insert(key.to_string(), value.to_string()); }
         "pane-border-style" => { app.pane_border_style = value.to_string(); }
         "pane-active-border-style" => { app.pane_active_border_style = value.to_string(); }
         "pane-border-hover-style" => { app.pane_border_hover_style = value.to_string(); }
@@ -2477,9 +2477,9 @@ pub fn parse_option_value(app: &mut AppState, key: &str, value: &str, _is_global
         "window-status-last-style" => { app.window_status_last_style = value.to_string(); }
         "status-left-style" => { app.status_left_style = value.to_string(); }
         "status-right-style" => { app.status_right_style = value.to_string(); }
-        "clock-mode-colour" | "clock-mode-style" => { app.user_options.insert(key.to_string(), value.to_string()); }
-        "pane-border-format" | "pane-border-status" | "pane-border-indicators" => { app.user_options.insert(key.to_string(), value.to_string()); }
-        // Read back from user_options by the copy mode gutter and the border
+        "clock-mode-colour" | "clock-mode-style" => { app.builtin_text_options.insert(key.to_string(), value.to_string()); }
+        "pane-border-format" | "pane-border-status" | "pane-border-indicators" => { app.builtin_text_options.insert(key.to_string(), value.to_string()); }
+        // Read back from builtin_text_options by the copy mode gutter and the border
         // renderer. Without an arm here they reached the fallthrough below,
         // which stored the value (so it worked) and reported the option as
         // unknown (#706). The value of copy-mode-line-numbers is checked
@@ -2487,12 +2487,12 @@ pub fn parse_option_value(app: &mut AppState, key: &str, value: &str, _is_global
         "copy-mode-line-numbers" | "copy-mode-line-number-style"
         | "copy-mode-current-line-number-style" | "pane-border-lines"
         | "copy-mode-match-style" | "copy-mode-current-match-style" | "copy-mode-mark-style" => {
-            app.user_options.insert(key.to_string(), value.to_string());
+            app.builtin_text_options.insert(key.to_string(), value.to_string());
         }
-        "popup-style" | "popup-border-style" | "popup-border-lines" => { app.user_options.insert(key.to_string(), value.to_string()); }
-        "window-style" | "window-active-style" => { app.user_options.insert(key.to_string(), value.to_string()); }
-        "wrap-search" => { app.user_options.insert(key.to_string(), value.to_string()); }
-        "lock-after-time" | "lock-command" => { app.user_options.insert(key.to_string(), value.to_string()); }
+        "popup-style" | "popup-border-style" | "popup-border-lines" => { app.builtin_text_options.insert(key.to_string(), value.to_string()); }
+        "window-style" | "window-active-style" => { app.builtin_text_options.insert(key.to_string(), value.to_string()); }
+        "wrap-search" => { app.builtin_text_options.insert(key.to_string(), value.to_string()); }
+        "lock-after-time" | "lock-command" => { app.builtin_text_options.insert(key.to_string(), value.to_string()); }
         "main-pane-width" => {
             if let Some(n) = crate::server::options::parse_main_pane_size(value) {
                 app.main_pane_width = n;
@@ -2556,7 +2556,7 @@ pub fn parse_option_value(app: &mut AppState, key: &str, value: &str, _is_global
             // a config file lands exactly where the same command typed at
             // runtime does. Before this, such an option (alternate-screen,
             // message-limit, history-file-limit) warned "unknown option" and
-            // was parked in user_options where nothing reads it, so
+            // was parked in builtin_text_options where nothing reads it, so
             // `set -g alternate-screen off` in psmux.conf left the pane
             // honouring the alternate screen. The value was already
             // validated against the catalog at the top of this function.
@@ -2572,7 +2572,7 @@ pub fn parse_option_value(app: &mut AppState, key: &str, value: &str, _is_global
             // Store @-prefixed user/plugin options separately from environment
             // so they don't leak into child shells (#105).
             if key.starts_with('@') {
-                app.user_options.insert(key.to_string(), value.to_string());
+                app.global_session_user_options.insert(key.to_string(), value.to_string());
             } else if !crate::server::option_catalog::is_valid_option_name(key) {
                 // Not an option tmux knows either: tmux's config load reports
                 // "invalid option" and sets nothing (cmd-set-option.c:269).
@@ -2584,11 +2584,11 @@ pub fn parse_option_value(app: &mut AppState, key: &str, value: &str, _is_global
             } else {
                 // A name tmux's table knows that psmux has no setter for
                 // (visual-silence, lock-command, status-keys). tmux accepts it
-                // and so does psmux: it is kept as text in user_options so
+                // and so does psmux: it is kept as text in builtin_text_options so
                 // `show` reads it back, and never in the environment, which
                 // would hand it to every pane as a variable (#137, #846). A
                 // genuine typo was refused above with "unknown option".
-                app.user_options.insert(key.to_string(), value.to_string());
+                app.builtin_text_options.insert(key.to_string(), value.to_string());
             }
 
             // Auto-source plugin conf files when @plugin is declared.

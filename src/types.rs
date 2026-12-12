@@ -2232,10 +2232,15 @@ pub struct AppState {
     /// Removal markers, hidden entries and shadowed global values that
     /// `environment` cannot express (tmux global vs session scopes, #775).
     pub env_scopes: crate::environ::EnvScopes,
-    /// User/plugin options (@-prefixed, tmux convention).
-    /// Stored separately from `environment` so they are NOT passed as
-    /// shell environment variables to child panes (#105).
-    pub user_options: std::collections::HashMap<String, String>,
+    /// Built in options kept as the text they were set to (`status-keys`,
+    /// `popup-style`, `window-style`, ...), for lack of a typed field, and the
+    /// names tmux's table knows that psmux has no setter for (#846). Kept out
+    /// of `environment`, which every child pane gets as variables (#105,
+    /// #137). No `@name` lives here.
+    pub builtin_text_options: std::collections::HashMap<String, String>,
+    /// User options (`@name`) set without `-w` or `-p`. Kept out of
+    /// `environment`, which every child pane gets as variables (#105).
+    pub global_session_user_options: std::collections::HashMap<String, String>,
     /// User options in tmux's GLOBAL window table (`set -gw @name`), which
     /// every window inherits from before the session chain is consulted
     /// (format.c format_find). A window's own `@name` lives in
@@ -2830,7 +2835,7 @@ impl AppState {
     /// kill-pane/kill-window/kill-session paths always kill the full tree,
     /// matching psmux's long-standing behavior, and are not affected by this.
     pub fn kill_descendants_on_exit(&self) -> bool {
-        match self.user_options.get("@kill-descendants") {
+        match self.global_session_user_options.get("@kill-descendants") {
             Some(v) => !matches!(
                 v.trim().to_ascii_lowercase().as_str(),
                 "off" | "0" | "false" | "no"
@@ -2848,7 +2853,7 @@ impl AppState {
     /// FailFasts on the first ConPTY read; enable per-user with
     /// `set -g @heal-crashed-panes on`.
     pub fn heal_crashed_panes(&self) -> bool {
-        match self.user_options.get("@heal-crashed-panes") {
+        match self.global_session_user_options.get("@heal-crashed-panes") {
             Some(v) => matches!(
                 v.trim().to_ascii_lowercase().as_str(),
                 "on" | "1" | "true" | "yes"
@@ -3699,7 +3704,8 @@ impl AppState {
             user_keys: crate::option_array::OptionArray::default(),
             environment: std::collections::HashMap::new(),
             env_scopes: crate::environ::EnvScopes::default(),
-            user_options: std::collections::HashMap::new(),
+            builtin_text_options: std::collections::HashMap::new(),
+            global_session_user_options: std::collections::HashMap::new(),
             global_window_user_options: std::collections::HashMap::new(),
             user_set_options: std::collections::HashSet::new(),
             session_option_globals: std::collections::HashMap::new(),

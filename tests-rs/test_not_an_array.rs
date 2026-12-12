@@ -131,11 +131,9 @@ fn a_config_line_warns_and_sets_nothing() {
         );
     }
     assert_eq!(crate::server::options::get_option_value(&app, "status-left"), before);
-    assert!(
-        !app.user_options.keys().any(|k| k.contains('[')),
-        "{:?}",
-        app.user_options.keys().collect::<Vec<_>>()
-    );
+    for table in [&app.builtin_text_options, &app.global_session_user_options] {
+        assert!(!table.keys().any(|k| k.contains('[')), "{:?}", table.keys().collect::<Vec<_>>());
+    }
 }
 
 #[test]

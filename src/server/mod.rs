@@ -1277,8 +1277,8 @@ fn drain_plugin_req(
         }
         CtrlReq::SetOptionAppend(option, value) => {
             if option.starts_with('@') {
-                let existing = app.user_options.get(&option).cloned().unwrap_or_default();
-                app.user_options.insert(option, format!("{}{}", existing, value));
+                let existing = app.global_session_user_options.get(&option).cloned().unwrap_or_default();
+                app.global_session_user_options.insert(option, format!("{}{}", existing, value));
             } else {
                 match option.as_str() {
                     // An ARRAY option appends an ITEM, not characters: tmux's
@@ -1298,7 +1298,7 @@ fn drain_plugin_req(
                         let _ = apply_set_option(app, &option, &value, true);
                     }
                     "window-style" | "window-active-style" => {
-                        app.user_options
+                        app.builtin_text_options
                             .entry(option.clone())
                             .or_default()
                             .push_str(&value);
@@ -1329,7 +1329,7 @@ fn drain_plugin_req(
             // For @-prefixed user options, check if the key exists.
             // For built-in options, check the user_set_options tracker.
             let already_set = if option.starts_with('@') {
-                app.user_options.contains_key(&option)
+                app.global_session_user_options.contains_key(&option)
             } else {
                 app.user_set_options.contains(&option)
             };
@@ -4768,7 +4768,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // Inject overlay state (popup, menu, confirm, display_panes)
                     {
                         // Inject clock_colour if set
-                        if let Some(cc) = app.user_options.get("clock-mode-colour") {
+                        if let Some(cc) = app.builtin_text_options.get("clock-mode-colour") {
                             if combined_buf.ends_with('}') {
                                 combined_buf.pop();
                                 combined_buf.push_str(",\"clock_colour\":\"");
@@ -4779,13 +4779,13 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         // clock-mode-style, the active window's or the global one.
                         crate::clock_style::append_frame_json(&app, &mut combined_buf);
                         // Inject pane-border-status and pane-border-format
-                        if let Some(pbs) = app.user_options.get("pane-border-status") {
+                        if let Some(pbs) = app.builtin_text_options.get("pane-border-status") {
                             if combined_buf.ends_with('}') {
                                 combined_buf.pop();
                                 combined_buf.push_str(",\"pane_border_status\":\"");
                                 combined_buf.push_str(&json_escape_string(pbs));
                                 combined_buf.push('"');
-                                if let Some(pbf) = app.user_options.get("pane-border-format") {
+                                if let Some(pbf) = app.builtin_text_options.get("pane-border-format") {
                                     combined_buf.push_str(",\"pane_border_format\":\"");
                                     combined_buf.push_str(&json_escape_string(pbf));
                                     combined_buf.push('"');
@@ -4795,7 +4795,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         }
                         // Inject pane-border-lines independently — it may be set
                         // without pane-border-status.
-                        if let Some(pbl) = app.user_options.get("pane-border-lines") {
+                        if let Some(pbl) = app.builtin_text_options.get("pane-border-lines") {
                             if combined_buf.ends_with('}') {
                                 combined_buf.pop();
                                 combined_buf.push_str(",\"pane_border_lines\":\"");
@@ -7056,8 +7056,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 CtrlReq::SetOptionAppend(option, value) => {
                     // Append to existing option value
                     if option.starts_with('@') {
-                        let existing = app.user_options.get(&option).cloned().unwrap_or_default();
-                        app.user_options.insert(option, format!("{}{}", existing, value));
+                        let existing = app.global_session_user_options.get(&option).cloned().unwrap_or_default();
+                        app.global_session_user_options.insert(option, format!("{}{}", existing, value));
                     } else {
                         match option.as_str() {
                             // ARRAY option: `-a` appends an item (see the
@@ -7079,7 +7079,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                             "pane-active-border-style" => { app.pane_active_border_style.push_str(&value); }
                             "pane-border-hover-style" => { app.pane_border_hover_style.push_str(&value); }
                             "window-style" | "window-active-style" => {
-                                app.user_options
+                                app.builtin_text_options
                                     .entry(option.clone())
                                     .or_default()
                                     .push_str(&value);
@@ -7106,7 +7106,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 }
                 CtrlReq::SetOptionOnlyIfUnset(option, value, resp) => {
                     let already_set = if option.starts_with('@') {
-                        app.user_options.contains_key(&option)
+                        app.global_session_user_options.contains_key(&option)
                     } else {
                         app.user_set_options.contains(&option)
                     };
@@ -7208,7 +7208,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     output.push_str(&format!("word-separators {}\n",
                         crate::util::quote_arg_if_needed(&app.word_separators)));
                     // tmux lists key-table with its root default; the value
-                    // itself lives in user_options, skipped in the loop below.
+                    // itself lives in builtin_text_options, skipped in the loop below.
                     output.push_str(&format!("key-table {}\n",
                         crate::util::quote_arg_if_needed(helpers::default_key_table(&app))));
                     if !app.pane_border_style.is_empty() {
@@ -7253,8 +7253,9 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     if !app.mode_style.is_empty() {
                         output.push_str(&format!("mode-style \"{}\"\n", app.mode_style));
                     }
-                    // Include @user-options (used by plugins)
-                    for (key, val) in &app.user_options {
+                    // The built in options kept as text, and the @user options
+                    // (used by plugins).
+                    for (key, val) in app.builtin_text_options.iter().chain(&app.global_session_user_options) {
                         if key == "key-table" { continue; }
                         output.push_str(&format!("{} \"{}\"\n", key, val));
                     }
@@ -9680,7 +9681,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
             // Inject overlay state (popup, menu, confirm, display_panes)
             {
                 // Inject clock_colour if set
-                if let Some(cc) = app.user_options.get("clock-mode-colour") {
+                if let Some(cc) = app.builtin_text_options.get("clock-mode-colour") {
                     if combined_buf.ends_with('}') {
                         combined_buf.pop();
                         combined_buf.push_str(",\"clock_colour\":\"");
@@ -9691,13 +9692,13 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 // clock-mode-style, the active window's or the global one.
                 crate::clock_style::append_frame_json(&app, &mut combined_buf);
                 // Inject pane-border-status and pane-border-format
-                if let Some(pbs) = app.user_options.get("pane-border-status") {
+                if let Some(pbs) = app.builtin_text_options.get("pane-border-status") {
                     if combined_buf.ends_with('}') {
                         combined_buf.pop();
                         combined_buf.push_str(",\"pane_border_status\":\"");
                         combined_buf.push_str(&json_escape_string(pbs));
                         combined_buf.push('"');
-                        if let Some(pbf) = app.user_options.get("pane-border-format") {
+                        if let Some(pbf) = app.builtin_text_options.get("pane-border-format") {
                             combined_buf.push_str(",\"pane_border_format\":\"");
                             combined_buf.push_str(&json_escape_string(pbf));
                             combined_buf.push('"');
@@ -9707,7 +9708,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 }
                 // Inject pane-border-lines independently — it may be set
                 // without pane-border-status.
-                if let Some(pbl) = app.user_options.get("pane-border-lines") {
+                if let Some(pbl) = app.builtin_text_options.get("pane-border-lines") {
                     if combined_buf.ends_with('}') {
                         combined_buf.pop();
                         combined_buf.push_str(",\"pane_border_lines\":\"");
