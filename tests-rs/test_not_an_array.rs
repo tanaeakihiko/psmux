@@ -174,7 +174,7 @@ fn show_and_formats_read_the_option_itself() {
             &app,
             "@u[0]",
             "",
-            crate::server::options::UserOptionTable::Session
+            crate::server::options::UserOptionTable::GlobalSession
         ),
         Some(("hello".to_string(), false))
     );

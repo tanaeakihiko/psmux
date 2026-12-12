@@ -169,7 +169,7 @@ fn a_user_option_nothing_holds_is_not_found_in_any_table() {
 
     app.global_session_user_options.insert("@empty".into(), String::new());
     assert_eq!(
-        lookup_user_option(&app, "@empty", "", UserOptionTable::Session),
+        lookup_user_option(&app, "@empty", "", UserOptionTable::GlobalSession),
         Some((String::new(), false)),
         "an empty value is still set",
     );

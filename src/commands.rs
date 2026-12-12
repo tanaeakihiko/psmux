@@ -885,9 +885,14 @@ fn generate_show_options(app: &AppState) -> String {
     output.push_str(&format!("remain-on-exit {}\n", app.remain_on_exit.as_str()));
     output.push_str(&format!("allow-predictions {}\n", if app.allow_predictions { "on" } else { "off" }));
     // The built in options kept as text, and the @user options.
-    for (key, val) in app.builtin_text_options.iter().chain(&app.global_session_user_options) {
+    for (key, val) in &app.builtin_text_options {
         output.push_str(&format!("{} \"{}\"\n", key, val));
     }
+    output.push_str(&crate::server::options::render_user_option_listing(
+        app,
+        crate::server::options::UserOptionTable::Session,
+        false,
+    ));
     output
 }
 

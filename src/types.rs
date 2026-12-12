@@ -2238,9 +2238,17 @@ pub struct AppState {
     /// of `environment`, which every child pane gets as variables (#105,
     /// #137). No `@name` lives here.
     pub builtin_text_options: std::collections::HashMap<String, String>,
-    /// User options (`@name`) set without `-w` or `-p`. Kept out of
-    /// `environment`, which every child pane gets as variables (#105).
+    /// User options (`@name`), one table per scope as in tmux (#1153): the
+    /// server's (`set -s @name`, tmux `global_options`), which has no parent
+    /// and which `#{@name}` reads before any other. All of these are kept out
+    /// of `environment`, which every child pane gets as variables (#105).
+    pub server_user_options: std::collections::HashMap<String, String>,
+    /// User options in the GLOBAL session table (`set -g @name`, tmux
+    /// `global_s_options`), the parent of the session's own.
     pub global_session_user_options: std::collections::HashMap<String, String>,
+    /// The session's own user options (`set @name`, tmux `s->options`).
+    /// `set -u @name` removes the entry, so the global value shows again.
+    pub session_user_options: std::collections::HashMap<String, String>,
     /// User options in tmux's GLOBAL window table (`set -gw @name`), which
     /// every window inherits from before the session chain is consulted
     /// (format.c format_find). A window's own `@name` lives in
@@ -2835,7 +2843,7 @@ impl AppState {
     /// kill-pane/kill-window/kill-session paths always kill the full tree,
     /// matching psmux's long-standing behavior, and are not affected by this.
     pub fn kill_descendants_on_exit(&self) -> bool {
-        match self.global_session_user_options.get("@kill-descendants") {
+        match crate::server::options::pane_user_option(self, None, None, "@kill-descendants") {
             Some(v) => !matches!(
                 v.trim().to_ascii_lowercase().as_str(),
                 "off" | "0" | "false" | "no"
@@ -2853,7 +2861,7 @@ impl AppState {
     /// FailFasts on the first ConPTY read; enable per-user with
     /// `set -g @heal-crashed-panes on`.
     pub fn heal_crashed_panes(&self) -> bool {
-        match self.global_session_user_options.get("@heal-crashed-panes") {
+        match crate::server::options::pane_user_option(self, None, None, "@heal-crashed-panes") {
             Some(v) => matches!(
                 v.trim().to_ascii_lowercase().as_str(),
                 "on" | "1" | "true" | "yes"
@@ -3705,7 +3713,9 @@ impl AppState {
             environment: std::collections::HashMap::new(),
             env_scopes: crate::environ::EnvScopes::default(),
             builtin_text_options: std::collections::HashMap::new(),
+            server_user_options: std::collections::HashMap::new(),
             global_session_user_options: std::collections::HashMap::new(),
+            session_user_options: std::collections::HashMap::new(),
             global_window_user_options: std::collections::HashMap::new(),
             user_set_options: std::collections::HashSet::new(),
             session_option_globals: std::collections::HashMap::new(),
@@ -4582,6 +4592,22 @@ pub enum CtrlReq {
         quiet: bool,
         resp: mpsc::Sender<String>,
     },
+    /// `set-option [-u|-a|-o|-q] @name [value]` for the server table (`-s`)
+    /// or the session's own (no scope flag) (#1153). A `-g` write stays with
+    /// the `SetOption*` requests. Replies `""` or `ERROR: ...`.
+    SetUserOption {
+        scope: crate::server::options::UserOptionScope,
+        option: String,
+        value: String,
+        unset: bool,
+        append: bool,
+        only_if_unset: bool,
+        quiet: bool,
+        resp: mpsc::Sender<String>,
+    },
+    /// The user option lines of a `show-options` listing, for one table, and
+    /// whether `-v` asked for the values alone.
+    UserOptionListing(mpsc::Sender<String>, crate::server::options::UserOptionTable, bool),
     /// `show-options [-g] [-A] <session option>` (#803): the value of one
     /// table (the global one with `-g`, else the session's resolved value) and
     /// whether the session inherits it.
@@ -5692,6 +5718,7 @@ impl CtrlReq {
             | CtrlReq::SessionOptionQuery(..)
             | CtrlReq::ScopeSessionListing(..)
             | CtrlReq::ShowOptions(_)
+            | CtrlReq::UserOptionListing(..)
             | CtrlReq::ShowWindowOptions(_)
             | CtrlReq::ListKeys(_)
             | CtrlReq::ListKeyNotes(..)

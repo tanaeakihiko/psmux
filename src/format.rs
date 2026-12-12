@@ -1309,8 +1309,8 @@ pub fn lookup_option_pub(name: &str, app: &AppState) -> Option<String> {
 
 fn lookup_option(name: &str, app: &AppState) -> Option<String> {
     if name.starts_with('@') {
-        // No window in hand: the global window table, then the session chain
-        // (format.c format_find with no pane).
+        // No window in hand: the server table, the global window table, then
+        // the session chain (format.c format_find with no pane).
         return crate::server::options::pane_user_option(app, None, None, name);
     }
     // An option resolves to exactly what `show-options -gv NAME` prints
@@ -1328,7 +1328,7 @@ fn lookup_option(name: &str, app: &AppState) -> Option<String> {
     app.builtin_text_options.get(name).cloned()
         .or_else(|| app.environment.get(name).cloned())
         .or_else(|| app.env_scopes.hidden_value(name))
-        .or_else(|| app.global_session_user_options.get(&format!("@{}", name)).cloned())
+        .or_else(|| crate::server::options::pane_user_option(app, None, None, &format!("@{}", name)))
 }
 
 // ─────────────────── comparison operators ─────────────────────────

@@ -273,12 +273,101 @@ pub(crate) fn is_global_window_user_write(window_flag: bool, global_flag: bool, 
     window_flag && global_flag && name.starts_with('@')
 }
 
+/// The tables a user option has outside the windows and panes (#1153).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum UserOptionScope {
+    /// `-s`: tmux's `global_options`.
+    Server,
+    /// `-g`: tmux's `global_s_options`.
+    GlobalSession,
+    /// No scope flag: the session's own table.
+    Session,
+}
+
+/// The table `set-option` flags pick for a user option, or `None` when they
+/// name a window or a pane. `-s` counts before any other flag
+/// (options_scope_from_flags, options.c:1090 at tag 3.8).
+pub(crate) fn user_option_scope(flags: &str, window_command: bool) -> Option<UserOptionScope> {
+    if flags.contains('s') {
+        Some(UserOptionScope::Server)
+    } else if window_command || flags.contains('w') || flags.contains('p') {
+        None
+    } else if flags.contains('g') {
+        Some(UserOptionScope::GlobalSession)
+    } else {
+        Some(UserOptionScope::Session)
+    }
+}
+
+/// The map behind one scope.
+pub(crate) fn user_option_store(
+    app: &AppState,
+    scope: UserOptionScope,
+) -> &std::collections::HashMap<String, String> {
+    match scope {
+        UserOptionScope::Server => &app.server_user_options,
+        UserOptionScope::GlobalSession => &app.global_session_user_options,
+        UserOptionScope::Session => &app.session_user_options,
+    }
+}
+
+/// `set-option [-u|-a|-o|-q] @name [value]` on one of those tables. Returns
+/// `""` or `ERROR: ...` like the window writer.
+pub(crate) fn apply_set_user_option(
+    app: &mut AppState,
+    scope: UserOptionScope,
+    option: &str,
+    value: &str,
+    unset: bool,
+    append: bool,
+    only_if_unset: bool,
+    quiet: bool,
+) -> String {
+    let store = match scope {
+        UserOptionScope::Server => &mut app.server_user_options,
+        UserOptionScope::GlobalSession => &mut app.global_session_user_options,
+        UserOptionScope::Session => &mut app.session_user_options,
+    };
+    write_user_option(store, option, value, unset, append, only_if_unset, quiet)
+}
+
+/// The write itself, shared with the global window table. `-u`, `-a` and
+/// `-o` look at that one table, never at a parent (options_get_only,
+/// cmd-set-option.c).
+fn write_user_option(
+    store: &mut std::collections::HashMap<String, String>,
+    option: &str,
+    value: &str,
+    unset: bool,
+    append: bool,
+    only_if_unset: bool,
+    quiet: bool,
+) -> String {
+    if unset {
+        store.remove(option);
+        return String::new();
+    }
+    if only_if_unset && store.contains_key(option) {
+        return if quiet { String::new() } else { format!("ERROR: already set: {}", option) };
+    }
+    let value = if append {
+        format!("{}{}", store.get(option).map(String::as_str).unwrap_or(""), value)
+    } else {
+        value.to_string()
+    };
+    store.insert(option.to_string(), value);
+    String::new()
+}
+
 /// Which table a `show-options <@name>` query reads (options_scope_from_flags).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum UserOptionTable {
-    /// No `-w`/`-p`: the session table (psmux's one
-    /// `global_session_user_options` map, which holds the server and the
-    /// session values too).
+    /// `-s`: the server table.
+    Server,
+    /// `-g`: the global session table.
+    GlobalSession,
+    /// No scope flag: the session's own table, then its parent, the global
+    /// session table.
     Session,
     /// `-w`: the target window's own table; with `-A` (`inherited`) its
     /// parent, the global window table, too.
@@ -301,7 +390,15 @@ pub(crate) fn lookup_user_option(
     // `@u[0]` reads @u (option_catalog::read_name).
     let name = crate::server::option_catalog::read_name(name);
     match table {
-        UserOptionTable::Session => app.global_session_user_options.get(name).map(|v| (v.clone(), false)),
+        UserOptionTable::Server => app.server_user_options.get(name).map(|v| (v.clone(), false)),
+        UserOptionTable::GlobalSession => {
+            app.global_session_user_options.get(name).map(|v| (v.clone(), false))
+        }
+        UserOptionTable::Session => app
+            .session_user_options
+            .get(name)
+            .map(|v| (v.clone(), false))
+            .or_else(|| app.global_session_user_options.get(name).map(|v| (v.clone(), true))),
         UserOptionTable::GlobalWindow => {
             app.global_window_user_options.get(name).map(|v| (v.clone(), false))
         }
@@ -316,6 +413,31 @@ pub(crate) fn lookup_user_option(
             None
         }
     }
+}
+
+/// The user option lines of a `show-options` listing, sorted by name. The
+/// server listing prints each one as a named query does. The session ones
+/// keep the `name "value"` form that listing has always had, and their caller
+/// strips the names for `-v`.
+pub(crate) fn render_user_option_listing(app: &AppState, table: UserOptionTable, values_only: bool) -> String {
+    let mut entries: std::collections::BTreeMap<&String, &String> = Default::default();
+    match table {
+        UserOptionTable::Server => {
+            entries.extend(&app.server_user_options);
+            return entries
+                .into_iter()
+                .map(|(name, value)| render_user_option_line(name, value, false, values_only))
+                .collect();
+        }
+        UserOptionTable::GlobalSession => entries.extend(&app.global_session_user_options),
+        UserOptionTable::Session => {
+            entries.extend(&app.global_session_user_options);
+            entries.extend(&app.session_user_options);
+        }
+        // render_window_options_for prints the window tables.
+        UserOptionTable::Window { .. } | UserOptionTable::GlobalWindow => {}
+    }
+    entries.into_iter().map(|(name, value)| format!("{} \"{}\"\n", name, value)).collect()
 }
 
 /// The text `show-options` prints for one user option: `name value`, with a
@@ -538,21 +660,10 @@ pub(crate) fn apply_set_window_option(
     if target == GLOBAL_WINDOW_TABLE {
         // `set -gw @k`: tmux's global_w_options table, which every window's
         // own table inherits from.
-        let store = &mut app.global_window_user_options;
-        if unset {
-            store.remove(option);
-            return String::new();
-        }
-        if only_if_unset && store.contains_key(option) {
-            return if quiet { String::new() } else { format!("ERROR: already set: {}", option) };
-        }
-        let value = if append {
-            format!("{}{}", store.get(option).map(String::as_str).unwrap_or(""), value)
-        } else {
-            value.to_string()
-        };
-        store.insert(option.to_string(), value);
-        return String::new();
+        return write_user_option(
+            &mut app.global_window_user_options,
+            option, value, unset, append, only_if_unset, quiet,
+        );
     }
     // pane-colours keeps its own window tables (#980).
     if crate::pane_colours::is_name(option) {
@@ -1287,6 +1398,7 @@ pub(crate) fn get_option_value(app: &AppState, name: &str) -> String {
             // A built in option kept as text, a @user option, then the
             // environment.
             app.builtin_text_options.get(name)
+                .or_else(|| app.session_user_options.get(name))
                 .or_else(|| app.global_session_user_options.get(name))
                 .cloned()
                 .or_else(|| app.environment.get(name).cloned())
@@ -2026,8 +2138,9 @@ pub(crate) fn apply_set_option(
             }
         }
         _ => {
-            // Store @user-options in dedicated map (NOT environment) to avoid
-            // leaking into child shell env vars (#105).
+            // Store @user-options in a dedicated map (NOT environment) to avoid
+            // leaking into child shell env vars (#105). This is the `-g`
+            // write; the other scopes go through apply_set_user_option.
             if option.starts_with('@') {
                 app.global_session_user_options.insert(option.to_string(), value.to_string());
             } else if option == "default-terminal" {
@@ -2248,14 +2361,11 @@ pub(crate) fn apply_set_pane_option(
     }
 }
 
-/// A pane's own value for a user option, then the value it inherits.
+/// What `#{@name}` expands to for a pane, or with no pane or window in hand.
 ///
-/// tmux resolves `#{@name}` for a pane through its options table, whose parent
-/// chain is the window's table and then `global_w_options`, and only then
-/// through the session's table and `global_s_options` (format.c format_find).
-/// psmux keeps the same order: the pane, the window (`setw @name`), the global
-/// window table (`set -gw @name`), then `global_session_user_options`, which
-/// holds both the session and the global session values (a psmux server holds one session).
+/// tmux's format_find reads the server table first, then the pane's chain
+/// (pane, window, global window), then the session's (session, global
+/// session) (format.c:4624-4634 at tag 3.8).
 pub(crate) fn pane_user_option(
     app: &AppState,
     window: Option<&crate::types::Window>,
@@ -2264,16 +2374,14 @@ pub(crate) fn pane_user_option(
 ) -> Option<String> {
     // `#{@u[0]}` reads @u (option_catalog::read_name).
     let name = crate::server::option_catalog::read_name(name);
-    if let Some(value) = pane.and_then(|p| p.pane_options.get(name)) {
-        return Some(value.clone());
-    }
-    if let Some(value) = window.and_then(|w| w.window_options.get(name)) {
-        return Some(value.clone());
-    }
-    if let Some(value) = app.global_window_user_options.get(name) {
-        return Some(value.clone());
-    }
-    app.global_session_user_options.get(name).cloned()
+    app.server_user_options
+        .get(name)
+        .or_else(|| pane.and_then(|p| p.pane_options.get(name)))
+        .or_else(|| window.and_then(|w| w.window_options.get(name)))
+        .or_else(|| app.global_window_user_options.get(name))
+        .or_else(|| app.session_user_options.get(name))
+        .or_else(|| app.global_session_user_options.get(name))
+        .cloned()
 }
 
 /// Body of `show-options -p [-A]` for one pane.
@@ -2416,6 +2524,10 @@ mod tests_issue803_session_options;
 #[cfg(test)]
 #[path = "../../tests-rs/test_issue648_window_scoped_options.rs"]
 mod tests_issue648_window_scoped_options;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_issue1153_user_option_scopes.rs"]
+mod tests_issue1153_user_option_scopes;
 
 #[cfg(test)]
 #[path = "../../tests-rs/test_issue795_followup_scope.rs"]

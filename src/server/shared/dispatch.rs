@@ -1780,6 +1780,18 @@ pub(crate) fn dispatch(
                     let _ = resp.send(crate::server::options::scope_session_listing(&app, &text, global, mark_inherited));
                 }
                 // copied from server/mod.rs run_server (line 8002 at 86a78100)
+                CtrlReq::SetUserOption { scope, option, value, unset, append, only_if_unset, quiet, resp } => {
+                    let reply = crate::server::options::apply_set_user_option(
+                        &mut app, scope, &option, &value, unset, append, only_if_unset, quiet,
+                    );
+                    // The status line and the border formats read them.
+                    meta_dirty = true;
+                    state_dirty = true;
+                    let _ = resp.send(reply);
+                }
+                CtrlReq::UserOptionListing(resp, table, values_only) => {
+                    let _ = resp.send(crate::server::options::render_user_option_listing(&app, table, values_only));
+                }
                 CtrlReq::SessionOptionQuery(resp, name, global) => {
                     let _ = resp.send(crate::server::options::session_option_query(&app, &name, global));
                 }
@@ -2113,9 +2125,10 @@ pub(crate) fn dispatch(
                     if !app.mode_style.is_empty() {
                         output.push_str(&format!("mode-style \"{}\"\n", app.mode_style));
                     }
-                    // The built in options kept as text, and the @user options
-                    // (used by plugins).
-                    for (key, val) in app.builtin_text_options.iter().chain(&app.global_session_user_options) {
+                    // The built in options kept as text. The @user options
+                    // are a request of their own (UserOptionListing), since
+                    // the flags pick their table.
+                    for (key, val) in &app.builtin_text_options {
                         if key == "key-table" { continue; }
                         output.push_str(&format!("{} \"{}\"\n", key, val));
                     }
