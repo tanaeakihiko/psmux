@@ -162,7 +162,7 @@ fn display_message_unknown_flags_are_refused_like_tmux() {
 #[test]
 fn a_user_option_nothing_holds_is_not_found_in_any_table() {
     let mut app = two_windows();
-    assert_eq!(lookup_user_option(&app, "@unset", "", UserOptionTable::Session), None);
+    assert_eq!(lookup_user_option(&app, "@unset", "", UserOptionTable::Session { inherited: true }), None);
     assert_eq!(lookup_user_option(&app, "@unset", "s:0", UserOptionTable::Window { inherited: false }), None);
     assert_eq!(lookup_user_option(&app, "@unset", "s:0", UserOptionTable::Window { inherited: true }), None);
     assert_eq!(lookup_user_option(&app, "@unset", "", UserOptionTable::GlobalWindow), None);

@@ -2518,12 +2518,14 @@ fn user_option_listing(
 }
 
 /// The table whose user options a session listing prints: the global one
-/// with `-g`, otherwise the session's.
+/// with `-g`, otherwise the session's own. `-A` adds none, as a listing in
+/// tmux takes user options from the one table (cmd-show-options.c
+/// cmd_show_options_all).
 fn session_listing_table(global: bool) -> crate::server::options::UserOptionTable {
     if global {
         crate::server::options::UserOptionTable::GlobalSession
     } else {
-        crate::server::options::UserOptionTable::Session
+        crate::server::options::UserOptionTable::Session { inherited: false }
     }
 }
 
@@ -6260,7 +6262,7 @@ match cmd {
             } else if !window_scope && has_g {
                 crate::server::options::UserOptionTable::GlobalSession
             } else if !window_scope {
-                crate::server::options::UserOptionTable::Session
+                crate::server::options::UserOptionTable::Session { inherited: has_a }
             } else if has_g {
                 crate::server::options::UserOptionTable::GlobalWindow
             } else {
@@ -6274,8 +6276,7 @@ match cmd {
             // client's own timeout error, and -q does not hide it.
             let output = match rrx.recv_timeout(Duration::from_millis(2000)) {
                 Ok(Some((value, inherited))) => {
-                    // Only `-A` marks an inherited name.
-                    crate::server::options::render_user_option_line(name, &value, has_a && inherited, has_v)
+                    crate::server::options::render_user_option_line(name, &value, inherited, has_v)
                 }
                 Err(_) => "ERROR: no response from server (timed out)\n".to_string(),
                 Ok(None) if has_q => String::new(),
@@ -8730,7 +8731,7 @@ fn dispatch_control_command(
                 } else if !window_scope2 && combined_has2('g') {
                     crate::server::options::UserOptionTable::GlobalSession
                 } else if !window_scope2 {
-                    crate::server::options::UserOptionTable::Session
+                    crate::server::options::UserOptionTable::Session { inherited: combined_has2('A') }
                 } else if combined_has2('g') {
                     crate::server::options::UserOptionTable::GlobalWindow
                 } else {
@@ -8740,7 +8741,7 @@ fn dispatch_control_command(
                 let _ = tx.send(CtrlReq::UserOptionLookup(urtx, name.to_string(), target_window2.clone(), table));
                 let reply = match urrx.recv_timeout(Duration::from_millis(2000)) {
                     Ok(Some((value, inherited))) => crate::server::options::render_user_option_line(
-                        name, &value, combined_has2('A') && inherited, value_only,
+                        name, &value, inherited, value_only,
                     ).trim_end_matches('\n').to_string(),
                     // A wait that ran out is an error, never "not set" (#832).
                     Err(_) => "\u{0001}ERR\u{0001}no response from server (timed out)".to_string(),

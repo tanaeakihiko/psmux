@@ -366,9 +366,9 @@ pub(crate) enum UserOptionTable {
     Server,
     /// `-g`: the global session table.
     GlobalSession,
-    /// No scope flag: the session's own table, then its parent, the global
-    /// session table.
-    Session,
+    /// No scope flag: the session's own table; with `-A` (`inherited`) its
+    /// parent, the global session table, too.
+    Session { inherited: bool },
     /// `-w`: the target window's own table; with `-A` (`inherited`) its
     /// parent, the global window table, too.
     Window { inherited: bool },
@@ -394,11 +394,15 @@ pub(crate) fn lookup_user_option(
         UserOptionTable::GlobalSession => {
             app.global_session_user_options.get(name).map(|v| (v.clone(), false))
         }
-        UserOptionTable::Session => app
-            .session_user_options
-            .get(name)
-            .map(|v| (v.clone(), false))
-            .or_else(|| app.global_session_user_options.get(name).map(|v| (v.clone(), true))),
+        UserOptionTable::Session { inherited } => {
+            if let Some(value) = app.session_user_options.get(name) {
+                return Some((value.clone(), false));
+            }
+            if inherited {
+                return app.global_session_user_options.get(name).map(|v| (v.clone(), true));
+            }
+            None
+        }
         UserOptionTable::GlobalWindow => {
             app.global_window_user_options.get(name).map(|v| (v.clone(), false))
         }
@@ -430,8 +434,10 @@ pub(crate) fn render_user_option_listing(app: &AppState, table: UserOptionTable,
                 .collect();
         }
         UserOptionTable::GlobalSession => entries.extend(&app.global_session_user_options),
-        UserOptionTable::Session => {
-            entries.extend(&app.global_session_user_options);
+        UserOptionTable::Session { inherited } => {
+            if inherited {
+                entries.extend(&app.global_session_user_options);
+            }
             entries.extend(&app.session_user_options);
         }
         // render_window_options_for prints the window tables.

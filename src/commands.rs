@@ -890,7 +890,7 @@ fn generate_show_options(app: &AppState) -> String {
     }
     output.push_str(&crate::server::options::render_user_option_listing(
         app,
-        crate::server::options::UserOptionTable::Session,
+        crate::server::options::UserOptionTable::Session { inherited: true },
         false,
     ));
     output

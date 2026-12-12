@@ -177,16 +177,22 @@ fn show_reads_the_table_asked_for() {
         assert_eq!(look("@s", table).as_deref(), s, "{table:?}");
         assert_eq!(look("@v", table).as_deref(), v, "{table:?}");
     }
-    assert_eq!(lookup_user_option(&app, "@s", "", UserOptionTable::Session), Some(("S".into(), false)));
-    assert_eq!(lookup_user_option(&app, "@v", "", UserOptionTable::Session), None);
+    // `-A` alone looks at the parent, and no table's parent is the server's.
+    for (inherited, global) in [(false, None), (true, Some(("G".to_string(), true)))] {
+        let table = UserOptionTable::Session { inherited };
+        assert_eq!(lookup_user_option(&app, "@s", "", table), Some(("S".into(), false)));
+        assert_eq!(lookup_user_option(&app, "@g", "", table), global);
+        assert_eq!(lookup_user_option(&app, "@v", "", table), None);
+    }
 }
 
 #[test]
 fn a_listing_prints_one_table_sorted() {
     let mut app = running();
-    run(&mut app, &["set -g @b G", "set -g @a G", "set -s @v 'V V'", "set -s @e ''"]);
+    run(&mut app, &["set -g @b G", "set -g @a G", "set -s @v 'V V'", "set -s @e ''", "set @o S"]);
     let list = |table, values| render_user_option_listing(&app, table, values);
     assert_eq!(list(UserOptionTable::GlobalSession, false), "@a \"G\"\n@b \"G\"\n");
+    assert_eq!(list(UserOptionTable::Session { inherited: false }, false), "@o \"S\"\n");
     assert_eq!(list(UserOptionTable::Server, false), "@e ''\n@v \"V V\"\n");
     assert_eq!(list(UserOptionTable::Server, true), "\nV V\n");
 }
